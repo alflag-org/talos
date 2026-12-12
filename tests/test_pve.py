@@ -8,9 +8,12 @@ import yaml
 from talos import cli, guests
 from talos.errors import SynchronizationError
 
-KEY = "ssh-ed25519 " + base64.b64encode(
-    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"k" * 32
-).decode()
+KEY = (
+    "ssh-ed25519 "
+    + base64.b64encode(
+        b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"k" * 32
+    ).decode()
+)
 
 
 class Cluster:
@@ -18,19 +21,33 @@ class Cluster:
         self.cloud = {
             "templates": {
                 "fc45": {
-                    "node": "node1", "storage": "fast", "import_storage": "local",
-                    "vmid": 9000, "release": 45, "build": "1.4", "sha256": "a" * 64,
+                    "node": "node1",
+                    "storage": "fast",
+                    "import_storage": "local",
+                    "vmid": 9000,
+                    "release": 45,
+                    "build": "1.4",
+                    "sha256": "a" * 64,
                 }
             },
             "vms": {
                 "worker": {
-                    "template": "fc45", "vmid": 110, "cores": 2, "memory_mib": 2048,
-                    "disk_gib": 16, "bridge": "vnet1", "address": "192.0.2.10/24",
-                    "gateway": "192.0.2.1", "dns": ["192.0.2.2"], "ssh_key": KEY,
+                    "template": "fc45",
+                    "vmid": 110,
+                    "cores": 2,
+                    "memory_mib": 2048,
+                    "disk_gib": 16,
+                    "bridge": "vnet1",
+                    "address": "192.0.2.10/24",
+                    "gateway": "192.0.2.1",
+                    "dns": ["192.0.2.2"],
+                    "ssh_key": KEY,
                 }
             },
         }
-        self.rows = [{"type": "node", "node": "node1", "status": "online", "private": "hidden"}]
+        self.rows = [
+            {"type": "node", "node": "node1", "status": "online", "private": "hidden"}
+        ]
         self.configs = {}
         self.writes = []
         self.pending = []
@@ -65,8 +82,18 @@ class Cluster:
             return self.rows
         if path.endswith("/storage"):
             return [
-                {"storage": "fast", "active": 1, "content": "images", "avail": self.available},
-                {"storage": "local", "active": 1, "content": "import", "avail": self.available},
+                {
+                    "storage": "fast",
+                    "active": 1,
+                    "content": "images",
+                    "avail": self.available,
+                },
+                {
+                    "storage": "local",
+                    "active": 1,
+                    "content": "import",
+                    "avail": self.available,
+                },
             ]
         if path.endswith("/content"):
             return self.imports
@@ -87,17 +114,24 @@ class Cluster:
             self.imports.append({"volid": "local:import/" + data["filename"]})
         elif path.endswith("/qemu") or path.endswith("/clone"):
             vmid = int(data.get("vmid", data.get("newid")))
-            self.rows.append({"node": "node1", "vmid": vmid, "type": "qemu", "name": data["name"]})
+            self.rows.append(
+                {"node": "node1", "vmid": vmid, "type": "qemu", "name": data["name"]}
+            )
             self.configs[vmid] = {
-                **(self.configs.get(9000, {})), **data, "template": 0,
-                "digest": "first", "scsi0": "fast:disk,size=5G",
+                **(self.configs.get(9000, {})),
+                **data,
+                "template": 0,
+                "digest": "first",
+                "scsi0": "fast:disk,size=5G",
                 "ide2": "fast:vm-110-cloudinit,media=cdrom",
             }
         elif path.endswith("/template"):
             self.configs[9000]["template"] = 1
         elif path.endswith("/resize"):
             assert data["digest"] == "first"
-            self.configs[110].update(digest="resized", scsi0="fast:disk,size=" + data["size"])
+            self.configs[110].update(
+                digest="resized", scsi0="fast:disk,size=" + data["size"]
+            )
         elif path.endswith("/config"):
             assert data["digest"] == "resized"
             conf = self.configs[110]
@@ -151,7 +185,13 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert len(pve.writes) == 3
     assert pve.run("vm", "worker", "--apply") == 0
     assert [path.split("/")[-1] for _, path, _ in pve.writes] == [
-        "download-url", "qemu", "template", "clone", "resize", "config", "start"
+        "download-url",
+        "qemu",
+        "template",
+        "clone",
+        "resize",
+        "config",
+        "start",
     ]
     assert pve.secrets[0][0] == "proxmox.template_token_id"
     assert pve.secrets[2][0] == "proxmox.vm_token_id"
@@ -166,11 +206,21 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert "UNCHANGED" in out and "token-" not in out and KEY not in out
 
 
-@pytest.mark.parametrize("field,value", [
-    ("vmid", 9000), ("cores", True), ("disk_gib", -1), ("address", "192.0.2.0/24"),
-    ("gateway", "192.0.3.1"), ("ssh_key", KEY + "\n" + KEY), ("ssh_key", "private"),
-    ("bridge", "br0,tag=10"), ("unexpected", 1), ("template", "unknown"),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("vmid", 9000),
+        ("cores", True),
+        ("disk_gib", -1),
+        ("address", "192.0.2.0/24"),
+        ("gateway", "192.0.3.1"),
+        ("ssh_key", KEY + "\n" + KEY),
+        ("ssh_key", "private"),
+        ("bridge", "br0,tag=10"),
+        ("unexpected", 1),
+        ("template", "unknown"),
+    ],
+)
 def test_invalid_input_stops_before_secrets_and_io(pve, field, value):
     pve.cloud["vms"]["worker"][field] = value
     assert pve.run("vm", "worker", "--apply") == 2
@@ -183,7 +233,9 @@ def test_duplicate_allocation_address(pve):
     assert not pve.requests
 
 
-@pytest.mark.parametrize("cause", ["quorum", "node", "capacity", "import", "vmid", "name"])
+@pytest.mark.parametrize(
+    "cause", ["quorum", "node", "capacity", "import", "vmid", "name"]
+)
 def test_conflict_blocks_template_creation(pve, cause):
     if cause == "quorum":
         pve.quorate = 0
@@ -194,13 +246,21 @@ def test_conflict_blocks_template_creation(pve, cause):
     elif cause == "import":
         pve.imports = [{"volid": f"local:import/fedora-9000-{'a' * 64}.qcow2"}]
     else:
-        pve.rows.append({"type": "lxc", "node": "node1", "vmid": 9000 if cause == "vmid" else 999,
-                         "name": "fc45" if cause == "name" else "old"})
+        pve.rows.append(
+            {
+                "type": "lxc",
+                "node": "node1",
+                "vmid": 9000 if cause == "vmid" else 999,
+                "name": "fc45" if cause == "name" else "old",
+            }
+        )
     assert pve.run("template", "fc45", "--apply") == 1
     assert not pve.writes
 
 
-@pytest.mark.parametrize("cause", ["pending", "drift", "ip", "shrink", "network", "injected"])
+@pytest.mark.parametrize(
+    "cause", ["pending", "drift", "ip", "shrink", "network", "injected"]
+)
 def test_clone_refuses_unsafe_source_or_target(pve, cause):
     assert pve.run("template", "fc45", "--apply") == 0
     if cause == "pending":
