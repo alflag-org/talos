@@ -36,10 +36,7 @@ def credentials(names):
         not isinstance(retrieved, dict)
         or set(retrieved) != set(names)
         or any(
-            not isinstance(value, str)
-            or not value
-            or "\r" in value
-            or "\n" in value
+            not isinstance(value, str) or not value or "\r" in value or "\n" in value
             for value in retrieved.values()
         )
     ):
@@ -94,13 +91,16 @@ def main(argv=None, *, command="registry-sync"):
     registry = command == "registry-sync"
     create = command in ("vm", "template")
     parser = argparse.ArgumentParser(
-        prog=command if registry else f"pve-{command}", allow_abbrev=False,
+        prog=command if registry else f"pve-{command}",
+        allow_abbrev=False,
     )
     parser.add_argument("--config", type=Path, default=Path("/etc/talos/config.yml"))
     if create:
         parser.add_argument("name", help="Declared allocation name")
     if registry or create:
-        parser.add_argument("--apply", action="store_true", help="Apply the displayed operation")
+        parser.add_argument(
+            "--apply", action="store_true", help="Apply the displayed operation"
+        )
     args = parser.parse_args(argv)
     values = {}
 

@@ -1,0 +1,242 @@
+import base64
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+import yaml
+
+from talos import cli, guests
+from talos.errors import SynchronizationError
+
+KEY = "ssh-ed25519 " + base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"k" * 32
+).decode()
+
+
+class Cluster:
+    def __init__(self):
+        self.cloud = {
+            "templates": {
+                "fc45": {
+                    "node": "node1", "storage": "fast", "import_storage": "local",
+                    "vmid": 9000, "release": 45, "build": "1.4", "sha256": "a" * 64,
+                }
+            },
+            "vms": {
+                "worker": {
+                    "template": "fc45", "vmid": 110, "cores": 2, "memory_mib": 2048,
+                    "disk_gib": 16, "bridge": "vnet1", "address": "192.0.2.10/24",
+                    "gateway": "192.0.2.1", "dns": ["192.0.2.2"], "ssh_key": KEY,
+                }
+            },
+        }
+        self.rows = [{"type": "node", "node": "node1", "status": "online", "private": "hidden"}]
+        self.configs = {}
+        self.writes = []
+        self.pending = []
+        self.quorate = 1
+        self.exitstatus = "OK"
+        self.running = False
+        self.imports = []
+        self.requests = []
+        self.secrets = []
+        self.available = 100 * 1024**3
+
+    def handler(self, req):
+        self.requests.append(req)
+        assert req.extensions["sni_hostname"] == "pve.example.org"
+        assert req.headers["Authorization"] == "PVEAPIToken=token-id=token-secret"
+        path = req.url.path.removeprefix("/api2/json")
+        if req.method == "GET":
+            data = self.read(path, req.url.params)
+        else:
+            form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+            self.writes.append((req.method, path, form))
+            data = self.write(path, form)
+        return httpx.Response(200, json={"data": data})
+
+    def read(self, path, params):
+        if path == "/access/permissions":
+            assert params["path"] == "/"
+            return {"/": {"Sys.Audit": 1, "VM.Audit": 1}}
+        if path == "/cluster/status":
+            return [{"type": "cluster", "name": "demo", "quorate": self.quorate}]
+        if path == "/cluster/resources":
+            return self.rows
+        if path.endswith("/storage"):
+            return [
+                {"storage": "fast", "active": 1, "content": "images", "avail": self.available},
+                {"storage": "local", "active": 1, "content": "import", "avail": self.available},
+            ]
+        if path.endswith("/content"):
+            return self.imports
+        if path.endswith("/network"):
+            return [{"iface": "vnet1", "active": 1}]
+        if path.endswith("/pending"):
+            return self.pending
+        if path.endswith("/config"):
+            return self.configs[int(path.split("/")[-2])]
+        if path.endswith("/status/current"):
+            return {"status": "running" if self.running else "stopped"}
+        if "/tasks/UPID:node1:" in path:
+            return {"status": "stopped", "exitstatus": self.exitstatus}
+        raise AssertionError(path)
+
+    def write(self, path, data):
+        if path.endswith("/download-url"):
+            self.imports.append({"volid": "local:import/" + data["filename"]})
+        elif path.endswith("/qemu") or path.endswith("/clone"):
+            vmid = int(data.get("vmid", data.get("newid")))
+            self.rows.append({"node": "node1", "vmid": vmid, "type": "qemu", "name": data["name"]})
+            self.configs[vmid] = {
+                **(self.configs.get(9000, {})), **data, "template": 0,
+                "digest": "first", "scsi0": "fast:disk,size=5G",
+                "ide2": "fast:vm-110-cloudinit,media=cdrom",
+            }
+        elif path.endswith("/template"):
+            self.configs[9000]["template"] = 1
+        elif path.endswith("/resize"):
+            assert data["digest"] == "first"
+            self.configs[110].update(digest="resized", scsi0="fast:disk,size=" + data["size"])
+        elif path.endswith("/config"):
+            assert data["digest"] == "resized"
+            conf = self.configs[110]
+            conf.update(data)
+            for key in ("cores", "onboot", "ciupgrade"):
+                conf[key] = int(data[key])
+            conf["net0"] = data["net0"].replace("virtio,", "virtio=AA:BB:CC:DD:EE:FF,")
+            return None
+        elif path.endswith("/status/start"):
+            self.running = True
+        else:
+            raise AssertionError(path)
+        return "UPID:node1:task:token-id:"
+
+
+@pytest.fixture
+def pve(environment):
+    cluster = Cluster()
+    del environment.config["registry"]
+    environment.config["cloud"] = cluster.cloud
+
+    def resolve(names):
+        cluster.secrets.append(names)
+        return dict(zip(names, ("token-id", "token-secret"), strict=True))
+
+    def run(command, *args):
+        environment.path.write_text(yaml.safe_dump(environment.config))
+        return cli.main(["--config", str(environment.path), *args], command=command)
+
+    environment.provider.get_many = resolve
+    environment.failure = cluster.handler
+    cluster.run = run
+    return cluster
+
+
+def test_audit_and_status_need_no_registry_or_write_credentials(pve, capsys):
+    assert pve.run("status") == 0
+    assert "hidden" not in capsys.readouterr().out
+    assert pve.run("template", "fc45") == 0
+    assert not pve.writes
+    assert pve.secrets == [list(cli.SECRET_NAMES[:2])] * 2
+
+
+def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
+    assert pve.run("template", "fc45", "--apply") == 0
+    download = pve.writes[0][2]
+    assert download["verify-certificates"] == "1"
+    assert download["checksum"] == "a" * 64
+    assert download["url"].endswith("/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2")
+    assert pve.run("vm", "worker") == 0
+    assert len(pve.writes) == 3
+    assert pve.run("vm", "worker", "--apply") == 0
+    assert [path.split("/")[-1] for _, path, _ in pve.writes] == [
+        "download-url", "qemu", "template", "clone", "resize", "config", "start"
+    ]
+    assert pve.secrets[0][0] == "proxmox.template_token_id"
+    assert pve.secrets[2][0] == "proxmox.vm_token_id"
+    assert pve.writes[-2][2]["sshkeys"].startswith("ssh-ed25519%20")
+    assert pve.writes[-2][2]["ciuser"] == "ops"
+    pve.running = False
+    assert pve.run("vm", "worker", "--apply") == 0
+    assert pve.run("template", "fc45", "--apply") == 0
+    assert len(pve.writes) == 7
+    assert not pve.running
+    out = capsys.readouterr().out
+    assert "UNCHANGED" in out and "token-" not in out and KEY not in out
+
+
+@pytest.mark.parametrize("field,value", [
+    ("vmid", 9000), ("cores", True), ("disk_gib", -1), ("address", "192.0.2.0/24"),
+    ("gateway", "192.0.3.1"), ("ssh_key", KEY + "\n" + KEY), ("ssh_key", "private"),
+    ("bridge", "br0,tag=10"), ("unexpected", 1), ("template", "unknown"),
+])
+def test_invalid_input_stops_before_secrets_and_io(pve, field, value):
+    pve.cloud["vms"]["worker"][field] = value
+    assert pve.run("vm", "worker", "--apply") == 2
+    assert not pve.secrets and not pve.requests
+
+
+def test_duplicate_allocation_address(pve):
+    pve.cloud["vms"]["worker2"] = {**pve.cloud["vms"]["worker"], "vmid": 111}
+    assert pve.run("vm", "worker", "--apply") == 2
+    assert not pve.requests
+
+
+@pytest.mark.parametrize("cause", ["quorum", "node", "capacity", "import", "vmid", "name"])
+def test_conflict_blocks_template_creation(pve, cause):
+    if cause == "quorum":
+        pve.quorate = 0
+    elif cause == "node":
+        pve.rows[0]["status"] = "offline"
+    elif cause == "capacity":
+        pve.available = 0
+    elif cause == "import":
+        pve.imports = [{"volid": f"local:import/fedora-9000-{'a' * 64}.qcow2"}]
+    else:
+        pve.rows.append({"type": "lxc", "node": "node1", "vmid": 9000 if cause == "vmid" else 999,
+                         "name": "fc45" if cause == "name" else "old"})
+    assert pve.run("template", "fc45", "--apply") == 1
+    assert not pve.writes
+
+
+@pytest.mark.parametrize("cause", ["pending", "drift", "ip", "shrink", "network", "injected"])
+def test_clone_refuses_unsafe_source_or_target(pve, cause):
+    assert pve.run("template", "fc45", "--apply") == 0
+    if cause == "pending":
+        pve.pending = [{"key": "name", "pending": "new"}]
+    elif cause == "drift":
+        pve.configs[9000]["description"] = "unmanaged"
+    elif cause == "ip":
+        pve.rows.append({"type": "lxc", "node": "node1", "vmid": 111, "name": "old"})
+        pve.configs[111] = {"net0": "name=eth0,ip=192.0.2.10/24"}
+    elif cause == "shrink":
+        pve.configs[9000]["scsi0"] = "fast:disk,size=20G"
+    elif cause == "network":
+        pve.cloud["vms"]["worker"]["bridge"] = "absent"
+    else:
+        pve.configs[9000]["cicustom"] = "local:snippets/override"
+    assert pve.run("vm", "worker", "--apply") == 1
+    assert len(pve.writes) == 3
+
+
+def test_failed_download_never_retries_or_deletes(pve, capsys):
+    pve.exitstatus = "error: token-secret"
+    assert pve.run("template", "fc45", "--apply") == 1
+    assert pve.run("template", "fc45", "--apply") == 1
+    assert len(pve.writes) == 1
+    assert "token-secret" not in capsys.readouterr().err
+
+
+def test_unknown_task_outcome_has_a_deadline(monkeypatch):
+    times = iter([0, 1801])
+    monkeypatch.setattr(guests.time, "monotonic", lambda: next(times))
+    api = type("API", (), {"call": lambda *args, **kwargs: "UPID:node1:one:"})
+    with pytest.raises(SynchronizationError, match="timed out"):
+        guests.task(api, "node1", "/start")
+
+
+def test_apply_must_be_spelled_out(pve):
+    with pytest.raises(SystemExit):
+        pve.run("vm", "worker", "--app")
+    assert not pve.requests

@@ -130,7 +130,15 @@ def _select(cloud, kind, name):
                 str(address) == entry["address"]
                 and str(gateway) == entry["gateway"]
                 and gateway in network
-                and len({network.network_address, network.broadcast_address, gateway, address.ip}) == 4
+                and len(
+                    {
+                        network.network_address,
+                        network.broadcast_address,
+                        gateway,
+                        address.ip,
+                    }
+                )
+                == 4
                 and address.ip not in addresses,
                 "address or gateway",
             )

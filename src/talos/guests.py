@@ -18,8 +18,17 @@ def status(api, scope):
     cluster = [c for c in api.get("/cluster/status") if c["type"] == "cluster"]
     check(len(cluster) == 1 and cluster[0]["name"] == scope, "unexpected PVE cluster")
     fields = {
-        "type", "node", "name", "vmid", "status", "template", "storage",
-        "disk", "maxdisk", "mem", "maxmem",
+        "type",
+        "node",
+        "name",
+        "vmid",
+        "status",
+        "template",
+        "storage",
+        "disk",
+        "maxdisk",
+        "mem",
+        "maxmem",
     }
     return {
         "cluster": scope,
@@ -40,7 +49,10 @@ def task(api, node, path, method="POST", **data):
     while time.monotonic() < deadline:
         state = api.get(f"/nodes/{node}/tasks/{quote(upid, safe='')}/status")
         if state["status"] == "stopped":
-            check(state.get("exitstatus") == "OK", "Proxmox task failed, inspect the task log")
+            check(
+                state.get("exitstatus") == "OK",
+                "Proxmox task failed, inspect the task log",
+            )
             return
         check(state["status"] == "running", "unexpected Proxmox task status")
         time.sleep(2)
@@ -49,7 +61,8 @@ def task(api, node, path, method="POST", **data):
 
 def match(guests, target, node):
     matches = [
-        g for g in guests
+        g
+        for g in guests
         if g["vmid"] == target.vmid or g.get("name", "").lower() == target.name
     ]
     if not matches:
@@ -57,8 +70,10 @@ def match(guests, target, node):
     row = matches[0]
     check(
         len(matches) == 1
-        and row["type"] == "qemu" and row["node"] == node
-        and row["vmid"] == target.vmid and row.get("name") == target.name,
+        and row["type"] == "qemu"
+        and row["node"] == node
+        and row["vmid"] == target.vmid
+        and row.get("name") == target.name,
         "VMID, name or node conflict",
     )
     return True
@@ -76,7 +91,9 @@ def check_address(api, guests, vm):
             for key, value in conf.items():
                 if re.fullmatch(r"(?:ipconfig|net)\d+", key):
                     ip = properties(value).get("ip", "").split("/")[0]
-                    check(ip != address, f"IPv4 address already assigned to {kind} {vmid}")
+                    check(
+                        ip != address, f"IPv4 address already assigned to {kind} {vmid}"
+                    )
             name = conf.get("name", conf.get("hostname", ""))
             check(name.lower() != vm.name, "guest name conflict")
 
@@ -93,13 +110,15 @@ def verify(api, target, image, *, creating=False):
     check(
         isinstance(pending, list)
         and not any("pending" in e or e.get("delete") for e in pending)
-        and not config.get("lock") and config.get("digest"),
+        and not config.get("lock")
+        and config.get("digest"),
         "guest has pending changes, a lock or no digest",
     )
     check(
         config.get("name") == target.name
         and config.get("description", "").strip() == identity(target)
-        and config.get("template", 0) == int(isinstance(target, Template) and not creating)
+        and config.get("template", 0)
+        == int(isinstance(target, Template) and not creating)
         and config.get("scsihw") == "virtio-scsi-pci"
         and config.get("boot") == "order=scsi0"
         and str(config.get("agent")) in {"1", "enabled=1"}
@@ -107,10 +126,13 @@ def verify(api, target, image, *, creating=False):
         and volume(config, "ide2").startswith(image.storage + ":")
         and "cloudinit" in volume(config, "ide2")
         and disk_mb("qemu", config)
-        and not any(k in config for k in ("args", "cicustom", "cipassword", "hookscript"))
+        and not any(
+            k in config for k in ("args", "cicustom", "cipassword", "hookscript")
+        )
         and not any(
             re.fullmatch(r"(?:ide|scsi|sata|virtio|net|ipconfig)\d+", k)
-            and k not in {"scsi0", "ide2", "net0", "ipconfig0"} for k in config
+            and k not in {"scsi0", "ide2", "net0", "ipconfig0"}
+            for k in config
         ),
         "guest identity or disk configuration differs, refusing to adopt or change it",
     )
@@ -121,29 +143,39 @@ def verify(api, target, image, *, creating=False):
             "expected a clean offline image",
         )
     else:
-        guest = normalize_guest({"type": "qemu", "vmid": target.vmid, "node": image.node}, config)
+        guest = normalize_guest(
+            {"type": "qemu", "vmid": target.vmid, "node": image.node}, config
+        )
         nic = properties(config.get("net0"))
         check(
-            guest.vcpu == target.cores and guest.memory_mb == target.memory_mib
+            guest.vcpu == target.cores
+            and guest.memory_mb == target.memory_mib
             and guest.disk_mb == target.disk_gib * 1024
-            and "virtio" in nic and nic.get("bridge") == target.bridge
+            and "virtio" in nic
+            and nic.get("bridge") == target.bridge
             and not set(nic).intersection({"tag", "trunks", "link_down"})
-            and properties(config.get("ipconfig0")) == {"ip": target.address, "gw": target.gateway}
+            and properties(config.get("ipconfig0"))
+            == {"ip": target.address, "gw": target.gateway}
             and config.get("nameserver", "").split() == list(target.dns)
-            and config.get("ciuser") == "ops" and config.get("ciupgrade") == 0
+            and config.get("ciuser") == "ops"
+            and config.get("ciupgrade") == 0
             and config.get("onboot") == 1
             and unquote(config.get("sshkeys", "")).strip() == target.ssh_key,
             "existing VM configuration differs, manual review required",
         )
     if creating:
-        check(api.get(path + "/status/current")["status"] == "stopped", "guest is not stopped")
+        check(
+            api.get(path + "/status/current")["status"] == "stopped",
+            "guest is not stopped",
+        )
     return config
 
 
 def capacity(stores, name, content, size):
     matches = [s for s in stores if s["storage"] == name]
     check(
-        len(matches) == 1 and matches[0].get("active") == 1
+        len(matches) == 1
+        and matches[0].get("active") == 1
         and content in matches[0]["content"].split(",")
         and matches[0].get("avail", 0) >= size,
         f"check {name} storage, content type and free space",
@@ -153,17 +185,30 @@ def capacity(stores, name, content, size):
 def create_template(api, image, root, filename):
     node = image.node
     task(
-        api, node, f"{root}/storage/{image.import_storage}/download-url",
-        content="import", filename=filename, url=image.url, checksum=image.sha256,
+        api,
+        node,
+        f"{root}/storage/{image.import_storage}/download-url",
+        content="import",
+        filename=filename,
+        url=image.url,
+        checksum=image.sha256,
         **{"checksum-algorithm": "sha256", "verify-certificates": 1},
     )
     task(
-        api, node, root + "/qemu",
-        vmid=image.vmid, name=image.name, description=identity(image),
-        ostype="l26", scsihw="virtio-scsi-pci",
+        api,
+        node,
+        root + "/qemu",
+        vmid=image.vmid,
+        name=image.name,
+        description=identity(image),
+        ostype="l26",
+        scsihw="virtio-scsi-pci",
         scsi0=f"{image.storage}:0,import-from={image.import_storage}:import/{filename}",
-        ide2=f"{image.storage}:cloudinit", boot="order=scsi0", agent=1,
-        serial0="socket", vga="serial0",
+        ide2=f"{image.storage}:cloudinit",
+        boot="order=scsi0",
+        agent=1,
+        serial0="socket",
+        vga="serial0",
     )
     verify(api, image, image, creating=True)
     task(api, node, f"{root}/qemu/{image.vmid}/template")
@@ -173,21 +218,40 @@ def create_template(api, image, root, filename):
 def clone(api, vm, root):
     image = vm.template
     task(
-        api, image.node, f"{root}/qemu/{image.vmid}/clone",
-        newid=vm.vmid, name=vm.name, description=identity(vm), full=1, storage=image.storage,
+        api,
+        image.node,
+        f"{root}/qemu/{image.vmid}/clone",
+        newid=vm.vmid,
+        name=vm.name,
+        description=identity(vm),
+        full=1,
+        storage=image.storage,
     )
     path = f"{root}/qemu/{vm.vmid}"
     config = verify(api, vm, image, creating=True)
     if disk_mb("qemu", config) < vm.disk_gib * 1024:
-        task(api, image.node, path + "/resize", "PUT", disk="scsi0",
-             size=f"{vm.disk_gib}G", digest=config["digest"])
+        task(
+            api,
+            image.node,
+            path + "/resize",
+            "PUT",
+            disk="scsi0",
+            size=f"{vm.disk_gib}G",
+            digest=config["digest"],
+        )
         config = verify(api, vm, image, creating=True)
     check(disk_mb("qemu", config) == vm.disk_gib * 1024, "unexpected cloned disk size")
     data = {
-        "digest": config["digest"], "cores": vm.cores, "memory": vm.memory_mib,
-        "net0": f"virtio,bridge={vm.bridge}", "ipconfig0": f"ip={vm.address},gw={vm.gateway}",
-        "nameserver": " ".join(vm.dns), "ciuser": "ops", "ciupgrade": 0,
-        "sshkeys": quote(vm.ssh_key, safe=""), "onboot": 1,
+        "digest": config["digest"],
+        "cores": vm.cores,
+        "memory": vm.memory_mib,
+        "net0": f"virtio,bridge={vm.bridge}",
+        "ipconfig0": f"ip={vm.address},gw={vm.gateway}",
+        "nameserver": " ".join(vm.dns),
+        "ciuser": "ops",
+        "ciupgrade": 0,
+        "sshkeys": quote(vm.ssh_key, safe=""),
+        "onboot": 1,
     }
     result = api.call("PUT", path + "/config", data=data)
     check(result is None, "unexpected configuration response")
@@ -202,7 +266,8 @@ def provision(api, scope, target, apply, emit):
     rows = cluster["resources"]
     check(cluster["quorate"], "cluster has no quorum")
     check(
-        [r["status"] for r in rows if r["type"] == "node" and r["node"] == image.node] == ["online"],
+        [r["status"] for r in rows if r["type"] == "node" and r["node"] == image.node]
+        == ["online"],
         "target node is missing or offline",
     )
     guests = [r for r in rows if r["type"] in ("lxc", "qemu")]
@@ -220,18 +285,25 @@ def provision(api, scope, target, apply, emit):
         capacity(stores, image.storage, "images", 5 * 1024**3)
         capacity(stores, image.import_storage, "import", 1024**3)
         filename = f"fedora-{image.vmid}-{image.sha256}.qcow2"
-        content = api.get(f"{root}/storage/{image.import_storage}/content", content="import")
+        content = api.get(
+            f"{root}/storage/{image.import_storage}/content", content="import"
+        )
         check(
             not any(row["volid"].endswith("/" + filename) for row in content),
             "import already present, inspect the previous operation",
         )
-        emit(f"CREATE template {label} {image.url} sha256={image.sha256} storage={image.storage}")
+        emit(
+            f"CREATE template {label} {image.url} sha256={image.sha256} storage={image.storage}"
+        )
         if apply:
             create_template(api, image, root, filename)
     else:
         check(match(guests, image, image.node), "create the selected template first")
         config = verify(api, image, image)
-        check(disk_mb("qemu", config) <= target.disk_gib * 1024, "cannot shrink template disk")
+        check(
+            disk_mb("qemu", config) <= target.disk_gib * 1024,
+            "cannot shrink template disk",
+        )
         capacity(stores, image.storage, "images", target.disk_gib * 1024**3)
         networks = api.get(root + "/network", type="any_bridge")
         check(
