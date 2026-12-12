@@ -81,7 +81,7 @@ class Registry:
         if identifier is not None:
             path += "/" + record_id(identifier)
         result = request(
-            self.client, "PATCH" if identifier else "POST", path, json=fields
+            self.client, "PATCH" if identifier else "POST", path, json=fields, expected=200 if identifier else 201
         )
         try:
             if not isinstance(result, dict):

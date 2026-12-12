@@ -143,10 +143,10 @@ class Proxmox:
         self.client = client
         self.extensions = {"sni_hostname": tls_server_name} if tls_server_name else {}
 
-    def _get(self, path, **kwargs):
+    def call(self, method, path, **kwargs):
         response = request(
             self.client,
-            "GET",
+            method,
             "/api2/json" + path,
             extensions=self.extensions,
             **kwargs,
@@ -155,9 +155,12 @@ class Proxmox:
             raise SynchronizationError("API returned invalid Proxmox data")
         return response["data"]
 
-    def assets(self):
+    def get(self, endpoint, **params):
+        return self.call("GET", endpoint, params=params)
+
+    def resources(self):
         # Cluster listings silently omit guests outside the token's audit scope.
-        permissions = self._get("/access/permissions", params={"path": "/"})
+        permissions = self.get("/access/permissions", path="/")
         if not isinstance(permissions, dict) or not all(
             permissions.get("/", {}).get(name) == 1
             for name in ("Sys.Audit", "VM.Audit")
@@ -165,24 +168,28 @@ class Proxmox:
             raise AuthenticationError(
                 "Proxmox token requires cluster-wide Sys.Audit and VM.Audit"
             )
-        resources = self._get("/cluster/resources")
+        resources = self.get("/cluster/resources")
         if not isinstance(resources, list):
             raise SynchronizationError("API returned invalid Proxmox resources")
-        nodes, guests, seen = [], [], set()
         for resource in resources:
             if not isinstance(resource, dict) or not isinstance(
                 resource.get("type"), str
             ):
                 raise SynchronizationError("API returned invalid Proxmox resource")
+        return resources
+
+    def assets(self):
+        nodes, guests, seen = [], [], set()
+        for resource in self.resources():
             kind = resource["type"]
             if kind == "node":
                 asset = Node(text(resource.get("node")))
             elif kind in {"qemu", "lxc"}:
                 vmid = positive(resource.get("vmid"))
                 node = text(resource.get("node"))
-                config = self._get(
+                config = self.get(
                     f"/nodes/{quote(node, safe='')}/{kind}/{vmid}/config",
-                    params={"current": 1},
+                    current=1,
                 )
                 if not isinstance(config, dict):
                     raise SynchronizationError(

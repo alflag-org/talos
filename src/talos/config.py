@@ -32,8 +32,9 @@ class Config:
     proxmox_url: str
     scope: str
     tls_server_name: str | None
-    registry_url: str
-    location: str
+    cloud: dict
+    registry_url: str | None
+    location: str | None
 
 
 def _text(value):
@@ -64,15 +65,15 @@ def _url(value):
     return value.rstrip("/")
 
 
-def load_config(path: Path) -> Config:
+def load_config(path: Path, *, registry_required=True) -> Config:
     try:
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
-        if not isinstance(raw, dict) or set(raw) != {"proxmox", "registry"}:
-            raise ConfigurationError(
-                "configuration requires proxmox and registry sections"
-            )
-        pve, registry = raw["proxmox"], raw["registry"]
-        if not isinstance(pve, dict) or not isinstance(registry, dict):
+        if not isinstance(raw, dict) or set(raw) - {"proxmox", "registry", "cloud"}:
+            raise ConfigurationError("invalid configuration keys")
+        pve = raw.get("proxmox")
+        registry = raw.get("registry", {})
+        cloud = raw.get("cloud", {})
+        if not all(isinstance(s, dict) for s in (pve, registry, cloud)):
             raise ConfigurationError("invalid configuration section")
         if not {"url", "cluster"} <= set(pve) or set(pve) - {
             "url",
@@ -80,14 +81,14 @@ def load_config(path: Path) -> Config:
             "tls_server_name",
         }:
             raise ConfigurationError("invalid proxmox configuration keys")
-        if not {"url", "location"} <= set(registry):
+        if registry_required and not {"url", "location"} <= set(registry):
             raise ConfigurationError(
                 "registry.location must select a verified existing Location"
             )
         if set(registry) - {"url", "location"}:
             raise ConfigurationError("invalid registry configuration keys")
-        location = _text(registry["location"])
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", location):
+        location = _text(registry["location"]) if "location" in registry else None
+        if location and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", location):
             raise ConfigurationError("registry.location must be a Location slug")
         server_name = pve.get("tls_server_name")
         if server_name is not None:
@@ -100,7 +101,8 @@ def load_config(path: Path) -> Config:
             _url(pve["url"]),
             _text(pve["cluster"]),
             server_name,
-            _url(registry["url"]),
+            cloud,
+            _url(registry["url"]) if "url" in registry else None,
             location,
         )
     except ConfigurationError:

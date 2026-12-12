@@ -13,7 +13,7 @@ python -m venv .venv
 run = """
 actionlint
 .venv/bin/ruff check .
-.venv/bin/ruff format --check .
+.venv/bin/ruff format --diff .
 .venv/bin/pytest
 .venv/bin/python -m build
 """
