@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from ipaddress import IPv4Address, IPv4Interface
 
 from .errors import ConfigurationError
@@ -103,9 +103,9 @@ def _select(cloud, kind, name):
     ids, addresses = set(), set()
     for cls, section in ((Template, "templates"), (VM, "vms")):
         for key, entry in cloud[section].items():
-            label(key, "name", r"[a-z][a-z0-9-]{0,61}[a-z0-9]")
+            label(key, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
             require(isinstance(entry, dict), "entry")
-            require(set(entry) == set(cls.__annotations__) - {"name"}, "keys")
+            require(set(entry) == {f.name for f in fields(cls)} - {"name"}, "keys")
             vmid = number(entry["vmid"], 100, 999999999, "vmid")
             require(key not in targets and vmid not in ids, "duplicate name or VMID")
             ids.add(vmid)

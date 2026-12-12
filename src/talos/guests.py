@@ -79,23 +79,23 @@ def match(guests, target, node):
     return True
 
 
-def check_address(api, guests, vm):
-    address = vm.address.split("/")[0]
+def check_conflicts(api, guests, target):
+    address = target.address.split("/")[0] if isinstance(target, VM) else None
     for row in guests:
         kind, vmid = row["type"], positive(row["vmid"])
-        if vmid == vm.vmid:
+        if vmid == target.vmid:
             continue
         node = quote(text(row["node"]), safe="")
         for current in (1, 0):
             conf = api.get(f"/nodes/{node}/{kind}/{vmid}/config", current=current)
             for key, value in conf.items():
-                if re.fullmatch(r"(?:ipconfig|net)\d+", key):
+                if address and re.fullmatch(r"(?:ipconfig|net)\d+", key):
                     ip = properties(value).get("ip", "").split("/")[0]
                     check(
                         ip != address, f"IPv4 address already assigned to {kind} {vmid}"
                     )
             name = conf.get("name", conf.get("hostname", ""))
-            check(name.lower() != vm.name, "guest name conflict")
+            check(name.lower() != target.name, "guest name conflict")
 
 
 def volume(config, key):
@@ -119,10 +119,14 @@ def verify(api, target, image, *, creating=False):
         and config.get("description", "").strip() == identity(target)
         and config.get("template", 0)
         == int(isinstance(target, Template) and not creating)
+        and config.get("ostype") == "l26"
+        and config.get("serial0") == "socket"
+        and config.get("vga") == "serial0"
         and config.get("scsihw") == "virtio-scsi-pci"
         and config.get("boot") == "order=scsi0"
         and str(config.get("agent")) in {"1", "enabled=1"}
         and volume(config, "scsi0").startswith(image.storage + ":")
+        and properties(config["scsi0"]).get("media", "disk") == "disk"
         and volume(config, "ide2").startswith(image.storage + ":")
         and "cloudinit" in volume(config, "ide2")
         and disk_mb("qemu", config)
@@ -158,8 +162,8 @@ def verify(api, target, image, *, creating=False):
             == {"ip": target.address, "gw": target.gateway}
             and config.get("nameserver", "").split() == list(target.dns)
             and config.get("ciuser") == "ops"
-            and config.get("ciupgrade") == 0
-            and config.get("onboot") == 1
+            and config.get("ciupgrade") in (0, "0")
+            and config.get("onboot") in (1, "1")
             and unquote(config.get("sshkeys", "")).strip() == target.ssh_key,
             "existing VM configuration differs, manual review required",
         )
@@ -175,7 +179,7 @@ def capacity(stores, name, content, size):
     matches = [s for s in stores if s["storage"] == name]
     check(
         len(matches) == 1
-        and matches[0].get("active") == 1
+        and matches[0].get("active") in (1, "1")
         and content in matches[0]["content"].split(",")
         and matches[0].get("avail", 0) >= size,
         f"check {name} storage, content type and free space",
@@ -215,7 +219,7 @@ def create_template(api, image, root, filename):
     verify(api, image, image)
 
 
-def clone(api, vm, root):
+def clone(api, scope, vm, root):
     image = vm.template
     task(
         api,
@@ -253,6 +257,12 @@ def clone(api, vm, root):
         "sshkeys": quote(vm.ssh_key, safe=""),
         "onboot": 1,
     }
+    # A full clone can take minutes. Check new reservations before attaching its NIC.
+    current = status(api, scope)
+    check(current["quorate"], "cluster lost quorum during clone")
+    guests = [r for r in current["resources"] if r["type"] in ("lxc", "qemu")]
+    check(match(guests, vm, image.node), "new VM is no longer visible")
+    check_conflicts(api, guests, vm)
     result = api.call("PUT", path + "/config", data=data)
     check(result is None, "unexpected configuration response")
     verify(api, vm, image)
@@ -273,8 +283,7 @@ def provision(api, scope, target, apply, emit):
     guests = [r for r in rows if r["type"] in ("lxc", "qemu")]
     exists = match(guests, target, image.node)
     label = f"{target.name} ({image.node}/{target.vmid})"
-    if isinstance(target, VM):
-        check_address(api, guests, target)
+    check_conflicts(api, guests, target)
     if exists:
         verify(api, target, image)
         emit(f"UNCHANGED {label}")
@@ -307,7 +316,10 @@ def provision(api, scope, target, apply, emit):
         capacity(stores, image.storage, "images", target.disk_gib * 1024**3)
         networks = api.get(root + "/network", type="any_bridge")
         check(
-            any(n["iface"] == target.bridge and n.get("active") == 1 for n in networks),
+            any(
+                n["iface"] == target.bridge and n.get("active") in (1, "1")
+                for n in networks
+            ),
             "active bridge or VNet required",
         )
         emit(
@@ -316,6 +328,6 @@ def provision(api, scope, target, apply, emit):
             f"{target.bridge} {target.address} gateway={target.gateway} DNS={','.join(target.dns)}"
         )
         if apply:
-            clone(api, target, root)
+            clone(api, scope, target, root)
     if apply:
         emit(f"CREATED {label}")

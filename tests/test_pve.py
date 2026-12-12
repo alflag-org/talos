@@ -98,7 +98,7 @@ class Cluster:
         if path.endswith("/content"):
             return self.imports
         if path.endswith("/network"):
-            return [{"iface": "vnet1", "active": 1}]
+            return [{"iface": "vnet1", "active": "1"}]
         if path.endswith("/pending"):
             return self.pending
         if path.endswith("/config"):
@@ -278,6 +278,61 @@ def test_clone_refuses_unsafe_source_or_target(pve, cause):
         pve.configs[9000]["cicustom"] = "local:snippets/override"
     assert pve.run("vm", "worker", "--apply") == 1
     assert len(pve.writes) == 3
+
+
+def test_address_reserved_while_cloning_leaves_an_offline_guest(pve, monkeypatch):
+    assert pve.run("template", "fc45", "--apply") == 0
+    write = pve.write
+
+    def reserve(path, data):
+        if path.endswith("/clone"):
+            pve.rows.append(
+                {"type": "qemu", "node": "node1", "vmid": 222, "name": "other"}
+            )
+            pve.configs[222] = {"ipconfig0": "ip=192.0.2.10/24"}
+        return write(path, data)
+
+    monkeypatch.setattr(pve, "write", reserve)
+    assert pve.run("vm", "worker", "--apply") == 1
+    assert pve.writes[-1][1].endswith("/resize")
+    assert "net0" not in pve.configs[110]
+    assert not pve.running
+
+
+def test_pending_rename_blocks_template_creation(pve, monkeypatch):
+    pve.rows.append({"type": "qemu", "node": "node1", "vmid": 111, "name": "old"})
+    read = pve.read
+
+    def pending(path, params):
+        if path.endswith("/111/config"):
+            return {"name": "old" if params["current"] == "1" else "fc45"}
+        return read(path, params)
+
+    monkeypatch.setattr(pve, "read", pending)
+    assert pve.run("template", "fc45", "--apply") == 1
+    assert not pve.writes
+
+
+def test_write_credentials_never_fall_back_to_audit(pve, environment):
+    environment.provider.get_many = lambda names: {names[0]: "id"}
+    assert pve.run("template", "fc45", "--apply") == 2
+    assert not pve.requests
+
+
+def test_ambiguous_start_cannot_restart_a_previously_created_guest(pve, monkeypatch):
+    assert pve.run("template", "fc45", "--apply") == 0
+    write = pve.write
+
+    def timeout(path, data):
+        if path.endswith("/start"):
+            raise httpx.ReadTimeout("token-secret")
+        return write(path, data)
+
+    monkeypatch.setattr(pve, "write", timeout)
+    assert pve.run("vm", "worker", "--apply") == 1
+    assert pve.run("vm", "worker", "--apply") == 0
+    assert len(pve.writes) == 7
+    assert not pve.running
 
 
 def test_failed_download_never_retries_or_deletes(pve, capsys):
