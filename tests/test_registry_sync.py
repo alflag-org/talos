@@ -284,7 +284,7 @@ def test_unknown_location_does_not_create_it(environment):
     "config",
     [
         "registry: {}\nregistry: {}",
-        "proxmox: {url: 'https://user:secret@example.org'}\nregistry: {}",
+        "providers: {lab: {type: proxmox, cluster: demo, url: 'https://user:secret@example.org'}}\nregistry: {}",
         "- wrong",
     ],
 )

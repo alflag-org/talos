@@ -105,6 +105,10 @@ def _select(cloud, kind, name):
         for key, entry in cloud[section].items():
             label(key, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
             require(isinstance(entry, dict), "entry")
+            if cls is VM and "operations" in entry:
+                # Operational policy can change without replacing the VM.
+                entry = dict(entry)
+                require(isinstance(entry.pop("operations"), dict), "operations")
             require(set(entry) == {f.name for f in fields(cls)} - {"name"}, "keys")
             vmid = number(entry["vmid"], 100, 999999999, "vmid")
             require(key not in targets and vmid not in ids, "duplicate name or VMID")

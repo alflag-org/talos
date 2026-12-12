@@ -27,10 +27,13 @@ def environment(tmp_path, monkeypatch):
         failure=None,
     )
     config = {
-        "proxmox": {
-            "url": "https://pve.example.internal:8006",
-            "cluster": "demo",
-            "tls_server_name": "pve.example.org",
+        "providers": {
+            "proxmox": {
+                "type": "proxmox",
+                "url": "https://pve.example.internal:8006",
+                "cluster": "demo",
+                "tls_server_name": "pve.example.org",
+            }
         },
         "registry": {"url": "https://registry.example.org", "location": "lab"},
     }

@@ -29,7 +29,10 @@ ConfigLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _ma
 
 @dataclass(frozen=True)
 class Config:
-    proxmox_url: str
+    provider: str
+    kind: str
+    atlas: str
+    proxmox_url: str | None
     scope: str
     tls_server_name: str | None
     cloud: dict
@@ -65,22 +68,47 @@ def _url(value):
     return value.rstrip("/")
 
 
-def load_config(path: Path, *, registry_required=True) -> Config:
+def load_config(path: Path, *, provider=None, registry_required=True) -> Config:
     try:
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
-        if not isinstance(raw, dict) or set(raw) - {"proxmox", "registry", "cloud"}:
+        if not isinstance(raw, dict) or set(raw) - {"providers", "registry", "atlas"}:
             raise ConfigurationError("invalid configuration keys")
-        pve = raw.get("proxmox")
+        providers = raw["providers"]
+        if not isinstance(providers, dict) or not providers:
+            raise ConfigurationError("at least one provider is required")
+        if provider is None and len(providers) == 1:
+            provider = next(iter(providers))
+        if provider not in providers or not re.fullmatch(
+            r"[a-z][a-z0-9-]{0,62}", provider
+        ):
+            raise ConfigurationError("select a configured --provider")
+        source = providers[provider]
+        kind = source["type"]
+        if kind == "proxmox":
+            if set(source) - {"type", "url", "cluster", "tls_server_name", "cloud"}:
+                raise ConfigurationError("invalid proxmox configuration keys")
+            url = _url(source["url"])
+            scope = _text(source["cluster"])
+            server_name = source.get("tls_server_name")
+            if server_name is not None and not re.fullmatch(
+                r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", server_name
+            ):
+                raise ConfigurationError("invalid TLS server name")
+            cloud = source.get("cloud", {})
+        elif (
+            kind == "managed"
+            and set(source) == {"type", "machines"}
+            and not registry_required
+        ):
+            url = server_name = None
+            scope = provider
+            cloud = source["machines"]
+        else:
+            raise ConfigurationError("unsupported provider for this operation")
+        atlas = _text(raw.get("atlas", "/home/ops/.local/bin/atlas"))
+        if not Path(atlas).is_absolute() or not isinstance(cloud, dict):
+            raise ConfigurationError("invalid Atlas executable or provider settings")
         registry = raw.get("registry", {})
-        cloud = raw.get("cloud", {})
-        if not all(isinstance(s, dict) for s in (pve, registry, cloud)):
-            raise ConfigurationError("invalid configuration section")
-        if not {"url", "cluster"} <= set(pve) or set(pve) - {
-            "url",
-            "cluster",
-            "tls_server_name",
-        }:
-            raise ConfigurationError("invalid proxmox configuration keys")
         if registry_required and not {"url", "location"} <= set(registry):
             raise ConfigurationError(
                 "registry.location must select a verified existing Location"
@@ -90,16 +118,12 @@ def load_config(path: Path, *, registry_required=True) -> Config:
         location = _text(registry["location"]) if "location" in registry else None
         if location and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", location):
             raise ConfigurationError("registry.location must be a Location slug")
-        server_name = pve.get("tls_server_name")
-        if server_name is not None:
-            server_name = _text(server_name)
-            if not re.fullmatch(
-                r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", server_name
-            ):
-                raise ConfigurationError("invalid TLS server name")
         return Config(
-            _url(pve["url"]),
-            _text(pve["cluster"]),
+            provider,
+            kind,
+            atlas,
+            url,
+            scope,
             server_name,
             cloud,
             _url(registry["url"]) if "url" in registry else None,

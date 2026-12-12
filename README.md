@@ -1,49 +1,66 @@
 # Talos
 
-Operator-triggered infrastructure commands executed through Atlas. Host configuration
-and deployment belong to Provisioning.
+Atlas runs Talos recipes and registry synchronization. [Provisioning](https://github.com/alflag-org/provisioning) owns the host configuration, including packages, application deployments and monitoring agents.
 
-## Proxmox guests
-
-[Provisioning](https://github.com/alflag-org/provisioning) renders the `cloud.templates`
-and `cloud.vms` allocations from inventory. Names select a declaration. No command
-assigns addresses or IDs, executes Ansible, or changes hypervisor packages.
+## Recipes
 
 ```sh
-atlas run pve-status
-atlas run pve-template fc45
-atlas run pve-template fc45 --apply
-atlas run pve-vm worker01
-atlas run pve-vm worker01 --apply
+atlas run recipe list
+atlas run recipe plan providers/status
+atlas run recipe plan images/prepare fc45
+atlas run recipe run images/prepare fc45
+atlas run recipe plan hosts/build worker01
+atlas run recipe run hosts/build worker01
+atlas run recipe plan service-out worker01 --service web
+atlas run recipe run service-out worker01 --service web
 ```
 
-Status emits JSON. Each preview uses the audit token and reads live state.
-Template creation downloads a checksum-pinned Fedora Cloud image to import
-storage and converts an offline QEMU guest into a template. VM creation makes
-a full clone on the same node, grows its disk, configures the network and SSH
-key for `ops` through Cloud-Init, then starts the new guest. Verify first boot
-and the host key separately. A running VM can still be initializing.
+Select `--provider NAME` after the recipe ID when several provider instances are configured. For a different configuration, put `--config PATH` before `list`, `plan` or `run`. Names select approved allocations. Keep the reviewed template and IP reservations in Provisioning.
 
-| Operation | Atlas secret names |
+| Recipe | Effect |
 | --- | --- |
-| Status and previews | `proxmox.api_token_id`, `proxmox.api_token_secret` |
-| Template apply | `proxmox.template_token_id`, `proxmox.template_token_secret` |
-| VM apply | `proxmox.vm_token_id`, `proxmox.vm_token_secret` |
+| `providers/status` | Read the selected Proxmox cluster and visible resources. |
+| `images/prepare` | Import a checksum-pinned Fedora Cloud image and convert it into an offline template. |
+| `hosts/create` | Clone, size and configure a new VM. Boot it once. |
+| `hosts/build` | Create the VM if required and delegate host configuration. A managed physical machine starts at configuration. |
+| `hosts/configure` | Delegate the selected host to Provisioning without creating or starting a machine. |
+| `service-in`, `service-out` | Change one `--service` binding and verify the result. The host stays up. |
+| `hosts/start`, `hosts/stop` | Change VM power only. Shutdown requires every declared service to be detached and drained. |
+| `hosts/delete` | Verify a stopped VM, detached services, a backup and explicit identity confirmation before removal. |
+| `hosts/retire` | Withdraw services, shut down, preserve a backup, delete, unregister and release the reservation. |
 
-Use separate tokens with cluster-wide node and guest audit, storage visibility
-and access to the selected network. Scope additional privileges to the relevant
-node, VMIDs and storage. The template token needs URL download, import and VM
-creation. The VM token needs clone, allocation, configuration, resize, network
-use and power management. Check the installed [API viewer](https://pve.proxmox.com/pve-docs/api-viewer/)
-for each endpoint. Registry settings and credentials are independent.
+`plan` reads live state and stops at the first required write or pending wait. `run` reevaluates the same recipe from the first step. Each step reports its ID and outcome. A delegated command can be applied without changing any managed fields. No recipe automatically admits a new host, restores traffic after a failure or treats an unknown outcome as success.
 
-Assign one controller. Apply locks the local configuration and checks quorum,
-identity and visible current and pending guest settings. Check reservations and
-in-guest static addresses outside Proxmox separately. Concurrent external
-writers are not serialized. An existing matching declaration is left alone,
-including when stopped. A conflicting object, task error or uncertain outcome
-requires inspection of the Proxmox task log, import and guest before retrying.
-Imports are retained. There is no automatic adoption, rollback or deletion.
+See [Writing recipes](docs/recipes.md) for the Python contract, provider examples, service adapters and retirement requirements.
+
+## Controller configuration
+
+Provisioning installs the pinned package in its own Atlas environment, discovers the commands and renders `/etc/talos/config.yml`. The example below enables auditing.
+
+```yaml
+atlas: /home/ops/.local/bin/atlas
+providers:
+  proxmox:
+    type: proxmox
+    url: https://pve.example.internal:8006
+    cluster: example-cluster
+    tls_server_name: pve.example.org
+registry:
+  url: https://registry.example.org
+  location: existing-location-slug
+```
+
+Keep the cluster identity stable. Use `tls_server_name` only when the connection alias differs from the verified certificate name. All API requests verify TLS. Each Proxmox provider uses its alias for the Atlas secret prefix.
+
+| Operation | Token pair for the example provider |
+| --- | --- |
+| Preview, status, service checks, configuration and registry reads | `proxmox.api_token_id`, `proxmox.api_token_secret` |
+| Image import | `proxmox.template_token_id`, `proxmox.template_token_secret` |
+| Create and build | `proxmox.vm_token_id`, `proxmox.vm_token_secret` |
+| Start and shutdown | `proxmox.power_token_id`, `proxmox.power_token_secret` |
+| Delete and retire | `proxmox.delete_token_id`, `proxmox.delete_token_secret` |
+
+Require cluster-wide audit visibility for each token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different configuration file. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `hosts/start`. Retained imports and conflicting guests require inspection.
 
 ## Registry synchronization
 
@@ -62,45 +79,7 @@ The default only reads APIs and displays CREATE, UPDATE, UNCHANGED, and MISSING.
 other unmanaged data. MISSING records are retained. There is no deletion option.
 Each execution fetches current state; a displayed plan is not a saved apply artifact.
 
-## Set up
-
-Provisioning owns the checkout, dedicated Atlas Python venv, program registration,
-shims, and non-secret configuration. Install this package in the venv. Atlas
-discovers entry points under `commands/` and owns the execution records.
-
-Configuration defaults to `/etc/talos/config.yml`:
-
-```yaml
-proxmox:
-  url: https://pve.example.internal:8006
-  cluster: example-cluster
-  tls_server_name: pve.example.org
-registry:
-  url: https://registry.example.org
-  location: existing-location-slug
-```
-
-Choose `registry.location` from the authenticated `/api/v1/locations` response;
-the command never creates a Location. Keep `cluster` stable: it is the identity
-scope, not a hostname. When an internal alias differs from the certificate name,
-`tls_server_name` selects the TLS SNI and certificate verification name while the
-URL remains the connection destination. Omit it when the names match. CA and
-hostname verification always remain enabled.
-
-Use Atlas's external secret provider with these logical names:
-
-```text
-proxmox.api_token_id
-proxmox.api_token_secret
-global_registry.access_client_id
-global_registry.access_client_secret
-```
-
-The Proxmox token needs cluster-wide `Sys.Audit` and `VM.Audit` permissions, including
-all guests. Registry credentials are a Cloudflare Access Service Token permitted
-by a Service Auth policy. Host-side secret mappings and bootstrap credentials stay
-outside this repository. Resolve the names with `atlas secret check` without
-displaying values. Missing configuration or secrets stop execution before writes.
+For registry sync, select an existing `registry.location` slug. The command never creates a Location. Use the Cloudflare Access service token `global_registry.access_client_id` and `global_registry.access_client_secret` through Atlas. Missing configuration or credentials stop the operation before writes.
 
 Resource quantities come from current guest configuration, without pending changes.
 Disk capacity is the sum of attached QEMU data disks or LXC managed volumes, rounded
