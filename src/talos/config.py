@@ -68,7 +68,28 @@ def _url(value):
     return value.rstrip("/")
 
 
-def load_config(path: Path, *, provider=None, registry_required=True) -> Config:
+def host_provider(providers, host):
+    """A name must identify exactly one declared VM or preinstalled machine."""
+    matches = []
+    for alias, source in providers.items():
+        if source["type"] == "proxmox":
+            machines = source.get("cloud", {}).get("vms", {})
+        elif source["type"] == "managed":
+            machines = source["machines"]
+        else:
+            raise ConfigurationError("unknown provider type")
+        if not isinstance(machines, dict):
+            raise ConfigurationError("invalid machine declarations")
+        if host in machines:
+            matches.append(alias)
+    if len(matches) != 1:
+        raise ConfigurationError("host must have exactly one allocation")
+    return matches[0]
+
+
+def load_config(
+    path: Path, *, host=None, provider=None, registry_required=True
+) -> Config:
     try:
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
         if not isinstance(raw, dict) or set(raw) - {"providers", "registry", "atlas"}:
@@ -76,7 +97,9 @@ def load_config(path: Path, *, provider=None, registry_required=True) -> Config:
         providers = raw["providers"]
         if not isinstance(providers, dict) or not providers:
             raise ConfigurationError("at least one provider is required")
-        if provider is None and len(providers) == 1:
+        if host is not None:
+            provider = host_provider(providers, host)
+        elif provider is None and len(providers) == 1:
             provider = next(iter(providers))
         if provider not in providers or not re.fullmatch(
             r"[a-z][a-z0-9-]{0,62}", provider

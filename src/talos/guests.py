@@ -106,6 +106,20 @@ def volume(config, key):
     return disk.get("file", disk.get("volume", ""))
 
 
+def machine_id(config):
+    try:
+        uid = UUID(properties(config.get("smbios1")).get("uuid"))
+    except (TypeError, ValueError, AttributeError):
+        raise SynchronizationError("guest has no verifiable UUID") from None
+    check(uid.int, "guest has no verifiable UUID")
+    return str(uid)
+
+
+def enrolling(vm, config):
+    # The initial admission belongs to this exact clone, never a reused VMID.
+    return f"{identity(vm)}-enrolling-{machine_id(config)}"
+
+
 def verify(api, target, image, *, creating=False):
     path = f"/nodes/{image.node}/qemu/{target.vmid}"
     config = api.get(path + "/config", current=1)
@@ -117,11 +131,16 @@ def verify(api, target, image, *, creating=False):
         and config.get("digest"),
         "guest has pending changes, a lock or no digest",
     )
+    description = config.get("description", "").strip()
+    expected = identity(target)
+    if isinstance(target, VM):
+        if creating:
+            expected += "-initializing"
+        elif description != expected:
+            expected = enrolling(target, config)
     check(
         config.get("name") == target.name
-        and config.get("description", "").strip()
-        == identity(target)
-        + ("-initializing" if creating and isinstance(target, VM) else "")
+        and description == expected
         and config.get("template", 0)
         == int(isinstance(target, Template) and not creating)
         and config.get("ostype") == "l26"
@@ -237,7 +256,7 @@ def create_template(run, api, image, root, filename):
         verify(api, image, image)
 
 
-def clone(run, api, scope, vm, root, resume):
+def clone(run, api, scope, vm, root, resume, enroll):
     image = vm.template
     path = f"{root}/qemu/{vm.vmid}"
     with run.step("infra.clone"):
@@ -276,7 +295,7 @@ def clone(run, api, scope, vm, root, resume):
         )
     data = {
         "digest": config["digest"],
-        "description": identity(vm),
+        "description": enrolling(vm, config) if enroll else identity(vm),
         "cores": vm.cores,
         "memory": vm.memory_mib,
         "net0": f"virtio,bridge={vm.bridge}",
@@ -326,53 +345,19 @@ def inspect_target(api, scope, target):
     return guests, exists
 
 
-def provision(run, api, scope, target):
-    image = target if isinstance(target, Template) else target.template
-    label = f"{target.name} ({image.node}/{target.vmid})"
+def prepare_image(run, api, scope, image):
     root = f"/nodes/{image.node}"
-    with run.step("placement.target"):
-        guests, exists = inspect_target(api, scope, target)
+    with run.step("placement.image"):
+        _, exists = inspect_target(api, scope, image)
         if exists:
-            conf = api.get(f"{root}/qemu/{target.vmid}/config", current=1)
-            if (
-                not isinstance(target, VM)
-                or conf.get("description", "").strip()
-                != identity(target) + "-initializing"
-            ):
-                verify(api, target, image)
-                run.emit(f"UNCHANGED {label}")
-                return
-            # Only an offline, unconfigured clone with our original marker can resume.
-            verify(api, target, image, creating=True)
+            verify(api, image, image)
+            run.emit(f"UNCHANGED {image.name}")
+            return
+    with run.step("image.capacity"):
         stores = api.get(root + "/storage")
-    if isinstance(target, Template):
-        with run.step("image.capacity"):
-            filename = preflight_image(api, image, root, stores)
-        create_template(run, api, image, root, filename)
-    else:
-        with run.step("infra.reservations"):
-            check(
-                match(guests, image, image.node), "create the selected template first"
-            )
-            config = verify(api, image, image)
-            check(
-                disk_mb("qemu", config) <= target.disk_gib * 1024,
-                "cannot shrink template disk",
-            )
-            needed = target.disk_gib * 1024
-            if exists:
-                needed = max(0, needed - disk_mb("qemu", conf))
-            capacity(stores, image.storage, "images", needed * 1024**2)
-            networks = api.get(root + "/network", type="any_bridge")
-            check(
-                any(
-                    n["iface"] == target.bridge and n.get("active") in (1, "1")
-                    for n in networks
-                ),
-                "active bridge or VNet required",
-            )
-        clone(run, api, scope, target, root, exists)
-    run.emit(f"CREATED {label}")
+        filename = preflight_image(api, image, root, stores)
+    create_template(run, api, image, root, filename)
+    run.emit(f"CREATED {image.name}")
 
 
 def preflight_image(api, image, root, stores):
@@ -399,6 +384,56 @@ class Guest:
         self.node = allocation.template.node
         self.path = f"/nodes/{self.node}/qemu/{allocation.vmid}"
 
+    def ensure(self, run, *, template_api, enroll, before_clone):
+        api, vm, image = self.api, self.vm, self.vm.template
+        root = f"/nodes/{self.node}"
+        with run.step("placement.vm"):
+            guests, exists = inspect_target(api, self.scope, vm)
+            if exists:
+                conf = api.get(self.path + "/config", current=1)
+                if (
+                    conf.get("description", "").strip()
+                    != identity(vm) + "-initializing"
+                ):
+                    verify(api, vm, image)
+                    run.emit(f"UNCHANGED {vm.name}")
+                    return
+                # Resume only a verified offline clone with the original marker.
+                verify(api, vm, image, creating=True)
+        missing_image = not match(guests, image, self.node)
+        image_api = template_api() if missing_image else None
+        before_clone()
+        if missing_image:
+            prepare_image(run, image_api, self.scope, image)
+            with run.step("placement.revalidate"):
+                guests, present = inspect_target(api, self.scope, vm)
+                check(
+                    present == exists and match(guests, image, self.node),
+                    "allocation changed during template preparation",
+                )
+        with run.step("infra.reservations"):
+            config = verify(api, image, image)
+            check(
+                disk_mb("qemu", config) <= vm.disk_gib * 1024,
+                "cannot shrink template disk",
+            )
+            needed = vm.disk_gib * 1024
+            if exists:
+                needed = max(0, needed - disk_mb("qemu", conf))
+            capacity(
+                api.get(root + "/storage"), image.storage, "images", needed * 1024**2
+            )
+            networks = api.get(root + "/network", type="any_bridge")
+            check(
+                any(
+                    n["iface"] == vm.bridge and n.get("active") in (1, "1")
+                    for n in networks
+                ),
+                "active bridge or VNet required",
+            )
+        clone(run, api, self.scope, vm, root, exists, enroll)
+        run.emit(f"CREATED {vm.name}")
+
     def observe(self, *, missing_ok=False):
         _, exists = inspect_target(self.api, self.scope, self.vm)
         if not exists and missing_ok:
@@ -414,13 +449,35 @@ class Guest:
         return config, state["status"]
 
     def incarnation(self, config):
-        raw = properties(config.get("smbios1")).get("uuid")
-        check(isinstance(raw, str) and UUID(raw).int, "guest has no verifiable UUID")
-        return f"{self.scope}/{self.node}/{self.vm.vmid}/{UUID(raw)}"
+        return f"{self.scope}/{self.node}/{self.vm.vmid}/{machine_id(config)}"
 
-    def power(self, run, start):
+    def current(self, expected):
+        config, state = self.observe()
+        check(self.incarnation(config) == expected, "guest identity changed")
+        return config, state
+
+    def pending_admission(self, config):
+        return config["description"].strip() == enrolling(self.vm, config)
+
+    def finish_admission(self, run, expected, writer):
+        config, _ = self.current(expected)
+        if not self.pending_admission(config):
+            return
+        result = run.write(
+            "close initial service admission",
+            writer().call,
+            "PUT",
+            self.path + "/config",
+            data={"digest": config["digest"], "description": identity(self.vm)},
+        )
+        check(
+            result is None and not self.pending_admission(self.current(expected)[0]),
+            "initial admission update was not confirmed",
+        )
+
+    def power(self, run, start, expected):
         wanted = "running" if start else "stopped"
-        if self.observe()[1] == wanted:
+        if self.current(expected)[1] == wanted:
             run.emit(f"UNCHANGED {wanted}")
             return
         action = "start" if start else "shutdown"
@@ -433,7 +490,10 @@ class Guest:
             self.path + "/status/" + action,
             **options,
         )
-        check(self.observe()[1] == wanted, "unexpected guest power state after task")
+        check(
+            self.current(expected)[1] == wanted,
+            "unexpected guest power state after task",
+        )
 
     def deletion_id(self, observed, *, stopped=True):
         config, state = observed

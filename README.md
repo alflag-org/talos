@@ -2,45 +2,40 @@
 
 Atlas runs Talos recipes and registry synchronization. [Provisioning](https://github.com/alflag-org/provisioning) owns the host configuration, including packages, application deployments and monitoring agents.
 
-## Commands
+## Host operations
 
-Run the Atlas shims directly on the controller. Use `--help` on any command.
-Commands preview by default. Add `--apply` to make changes.
-
-```sh
-provider-status
-image-prepare fc45
-image-prepare fc45 --apply
-host-build worker01
-host-build worker01 --apply
-service-out worker01 web
-service-out worker01 web --apply
-```
-
-Use `--provider NAME` when several providers are configured and `--config PATH`
-to select another configuration file. Names refer to approved allocations in Provisioning.
+Run `host-ctl ACTION HOST` on the controller. The action takes effect immediately.
+The host name must select one allocation across all configured providers.
+The reviewed recipe supplies the image, components, service bindings and completion
+condition. There are no runtime overrides.
 
 | Command | Effect |
 | --- | --- |
-| `provider-status` | Read the selected Proxmox cluster and visible resources. Always read-only. |
-| `image-prepare TEMPLATE` | Import a checksum-pinned Fedora Cloud image and convert it into an offline template. |
-| `host-create HOST` | Clone, size and configure a new VM. Boot it once. |
-| `host-build HOST` | Create the VM if required and delegate host configuration. A managed physical machine starts at configuration. |
-| `host-configure HOST` | Delegate to Provisioning without creating or starting a machine. |
-| `service-in HOST SERVICE` | Verify readiness and admit one member. |
-| `service-out HOST SERVICE` | Withdraw one member and wait for it to drain. The host stays up. |
-| `host-start HOST` | Start the VM without admitting traffic. |
-| `host-stop HOST` | Shut down the VM after verifying all services are detached and drained. |
-| `host-delete HOST` | Verify a stopped VM, detached services and a backup before removal. |
-| `host-retire HOST` | Withdraw services, shut down, preserve a backup, delete, unregister and release the reservation. |
-| `registry-sync` | Compare Proxmox assets with Global Registry and optionally create or update records. |
+| `host-ctl create worker01` | Prepare a missing template and VM, apply Provisioning, register monitoring and follow the initial admission policy. |
+| `host-ctl start worker01` | Start a stopped VM without admitting traffic. |
+| `host-ctl stop worker01` | Shut down gracefully after every member has drained. |
+| `host-ctl in worker01` | Check readiness and admit all declared members. |
+| `host-ctl out worker01` | Withdraw all members and wait for outstanding work to finish. |
+| `host-ctl delete worker01` | Verify ownership, drain, shut down, preserve and verify a backup, delete the VM, unregister monitoring and release the allocation. |
 
-A recipe preview reads live state and stops at the first required write or pending wait.
-`--apply` reevaluates the recipe from the first step. For `host-delete` and `host-retire`,
-also pass `--confirm CLUSTER/NODE/VMID/UUID` using the exact `TARGET` from the preview.
-Each step reports its ID and outcome. Only `service-in` admits traffic.
+Use `create` again after a failed step. A running host is reconfigured in place.
+A stopped VM stays stopped. Repeating `create` preserves an intentional withdrawal.
+A preinstalled machine supports `create`, `in` and `out` only.
 
-See [Writing recipes](docs/recipes.md) for the Python contract, provider examples, service adapters and retirement requirements.
+Deletion requires independent allocation and backup evidence. The recipe remains
+in Git. A later `create` must reacquire the reservation and creates a fresh disk.
+It does not restore application data.
+
+See [Writing recipes](docs/recipes.md) for the contract and failure handling.
+Exit codes are 0 for success, 1 for an operational failure and 2 for invalid
+arguments, configuration or credentials.
+
+## Provider utilities
+
+`provider-status` reads cluster resources. `image-prepare TEMPLATE` previews
+an image import and accepts `--apply` for advance preparation. Both accept
+`--provider NAME` when several providers are configured. Host operations select
+the provider and prepare images automatically.
 
 ## Controller configuration
 
@@ -63,13 +58,13 @@ Keep the cluster identity stable. Use `tls_server_name` only when the connection
 
 | Operation | Token pair for the example provider |
 | --- | --- |
-| Preview, status, service checks, configuration and registry reads | `proxmox.api_token_id`, `proxmox.api_token_secret` |
+| Preview, status, service operations and registry reads | `proxmox.api_token_id`, `proxmox.api_token_secret` |
 | Image import | `proxmox.template_token_id`, `proxmox.template_token_secret` |
-| Create and build | `proxmox.vm_token_id`, `proxmox.vm_token_secret` |
+| VM creation and closing initial admission | `proxmox.vm_token_id`, `proxmox.vm_token_secret` |
 | Start and shutdown | `proxmox.power_token_id`, `proxmox.power_token_secret` |
-| Delete and retire | `proxmox.delete_token_id`, `proxmox.delete_token_secret` |
+| VM deletion and its graceful shutdown | `proxmox.delete_token_id`, `proxmox.delete_token_secret` |
 
-Require cluster-wide audit visibility for each token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different configuration file. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-start HOST --apply`. Retained imports and conflicting guests require inspection.
+Require cluster-wide audit visibility for each token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different configuration file. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-ctl start HOST`. Retained imports and conflicting guests require inspection.
 
 ## Registry synchronization
 

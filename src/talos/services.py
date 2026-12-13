@@ -21,11 +21,38 @@ def identifier(value):
 
 
 def command(value):
-    from .recipes import RECIPES
-
-    if identifier(value) in RECIPES or value in {"provision", "registry-sync"}:
-        raise ConfigurationError("invalid service command")
+    if identifier(value) in {
+        "host-ctl",
+        "image-prepare",
+        "provider-status",
+        "provision",
+        "registry-sync",
+    }:
+        raise ConfigurationError("invalid or recursive Atlas adapter")
     return value
+
+
+def require_commands(atlas, names):
+    """Check the deployed catalog before a workflow can leave partial infrastructure."""
+    if not names:
+        return
+    try:
+        result = subprocess.run(
+            [atlas, "command", "list"],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        available = result.stdout.decode("utf-8").splitlines()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ConfigurationError("Atlas command catalog is unavailable") from None
+    missing = names.difference(available)
+    if missing:
+        raise ConfigurationError(
+            "missing Atlas commands: " + ", ".join(sorted(missing))
+        )
 
 
 def invoke(atlas, name, *args, timeout=60, capture=False):
@@ -50,6 +77,7 @@ class State:
     active: bool
     drained: bool
     healthy: bool
+    initial: bool | None = None
 
 
 class AtlasService:
@@ -66,8 +94,12 @@ class AtlasService:
         raw = invoke(self.atlas, self.command, "status", *self.args, capture=True)
         try:
             data = json.loads(raw)
+            initial = data.pop("initial", None) if isinstance(data, dict) else None
             if (
-                set(data) != {"service", "target", "active", "drained", "healthy"}
+                not isinstance(data, dict)
+                or set(data) != {"service", "target", "active", "drained", "healthy"}
+                or (initial is not None and type(initial) is not bool)
+                or (initial and not data["drained"])
                 or (data["service"], data["target"]) != self.args[:2]
                 or any(
                     type(data[k]) is not bool for k in ("active", "drained", "healthy")
@@ -75,7 +107,7 @@ class AtlasService:
                 or (data["active"] and data["drained"])
             ):
                 raise ValueError
-            return State(data["active"], data["drained"], data["healthy"])
+            return State(data["active"], data["drained"], data["healthy"], initial)
         except (TypeError, ValueError, KeyError):
             raise SynchronizationError("invalid service status or identity") from None
 
@@ -171,7 +203,7 @@ class HAProxy:
 
 
 def bindings(atlas, host):
-    settings = host.operations.get("services", {})
+    settings = host.operations.get("services")
     if not isinstance(settings, dict):
         raise ConfigurationError("invalid service bindings")
     services = {}

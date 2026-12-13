@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from talos import cli, services
+from talos import cli, recipes, services
 from talos.errors import ConfigurationError, SynchronizationError
 from talos.runner import Run
 from talos.services import HAProxy
@@ -30,7 +30,7 @@ def managed(environment):
 
     def run(command, *args):
         environment.path.write_text(yaml.safe_dump(environment.config))
-        return cli.main(command, ["--config", str(environment.path), *args])
+        return cli.main("host-ctl", [command, *args])
 
     return run
 
@@ -41,7 +41,12 @@ def test_command_paths_match_their_recipes(monkeypatch, capsys):
         "-".join(path.relative_to(root).with_suffix("").parts): path
         for path in root.rglob("*.py")
     }
-    assert entries.keys() == {*cli.RECIPES, "registry-sync"}
+    assert entries.keys() == {
+        "host-ctl",
+        "provider-status",
+        "image-prepare",
+        "registry-sync",
+    }
     for name, path in entries.items():
         monkeypatch.setattr(sys, "argv", [str(path), "--help"])
         with pytest.raises(SystemExit) as result:
@@ -52,17 +57,18 @@ def test_command_paths_match_their_recipes(monkeypatch, capsys):
 
 def test_service_cannot_invoke_a_talos_command(managed, environment):
     machine = environment.config["providers"]["rack"]["machines"]["machine"]
-    machine["operations"]["services"]["web"]["command"] = "host-stop"
-    assert managed("service-out", "machine", "web", "--apply") == 2
+    machine["operations"]["services"]["web"]["command"] = "host-ctl"
+    assert managed("out", "machine") == 2
 
 
 def test_physical_scope_rejects_vm_operations_and_ambiguous_choice(
     managed, environment
 ):
-    assert managed("host-create", "machine", "--apply") == 2
+    for action in ("start", "stop", "delete"):
+        assert managed(action, "machine") == 2
+    assert managed("create", "unknown") == 2
     environment.config["providers"]["other"] = environment.config["providers"]["rack"]
-    assert managed("host-build", "machine") == 2
-    assert managed("host-build", "machine", "--provider", "rack") == 0
+    assert managed("create", "machine") == 2
     assert not environment.requests
 
 
@@ -86,9 +92,8 @@ def test_service_replay_is_read_only_after_transition(managed, monkeypatch):
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(state).encode())
 
     monkeypatch.setattr(services.subprocess, "run", invoke)
-    for recipe in ("service-in", "service-out"):
-        for flags in ((), ("--apply",), ("--apply",)):
-            assert managed(recipe, "machine", "web", *flags) == 0
+    for action in ("in", "in", "out", "out"):
+        assert managed(action, "machine") == 0
     assert writes == ["admit", "withdraw"]
 
 
@@ -118,7 +123,7 @@ def test_service_refusal_prevents_admission(managed, invalid, monkeypatch):
         return json.dumps(data) if invalid else "invalid JSON"
 
     monkeypatch.setattr(services, "invoke", invoke)
-    assert managed("service-in", "machine", "web", "--apply") == 1
+    assert managed("in", "machine") == 1
     assert calls == ["status"]
 
 
@@ -127,10 +132,10 @@ def test_driver_failure_is_redacted(managed, monkeypatch, capsys):
         raise subprocess.CalledProcessError(1, "secret", stderr=b"token")
 
     monkeypatch.setattr(services.subprocess, "run", fail)
-    assert managed("service-out", "machine", "web", "--apply") == 1
+    assert managed("out", "machine") == 1
     output = capsys.readouterr()
     assert "secret" not in output.err and "token" not in output.err
-    assert "FAILED traffic.web.withdraw" in output.out
+    assert "FAILED traffic.preflight" in output.out
 
 
 def test_haproxy_checks_identity_and_waits_for_stable_health(monkeypatch):
@@ -206,3 +211,46 @@ def test_dns_acceptance_uses_direct_response(monkeypatch, result):
     else:
         with pytest.raises(SynchronizationError):
             services.probe_dns("192.0.2.24", "example.test.", recursive=True)
+
+
+def test_physical_create_resolves_provider_and_uses_authoritative_membership(
+    managed, environment, monkeypatch
+):
+    environment.config["providers"]["other"] = {
+        "type": "proxmox",
+        "url": "https://example.test",
+        "cluster": "lab",
+    }
+    machine = environment.config["providers"]["rack"]["machines"]["machine"]
+    ops = machine["operations"]
+    ops["on_create"] = "serving"
+    calls = []
+
+    def provision(atlas, command, *args, **kwargs):
+        assert command == "provision" and args[-1] == MACHINE
+
+    state = dict(
+        service="web",
+        target="rack/" + MACHINE,
+        active=False,
+        healthy=True,
+        drained=True,
+    )
+
+    def route(atlas, command, action, *args, **kwargs):
+        if action == "status":
+            return json.dumps(state)
+        calls.append(action)
+        state.update(
+            active=action == "admit", drained=action == "withdraw", initial=False
+        )
+
+    monkeypatch.setattr(recipes, "invoke", provision)
+    monkeypatch.setattr(services, "invoke", route)
+    assert managed("create", "machine") == 1
+    state["initial"] = True
+    assert managed("create", "machine") == 0
+    assert managed("out", "machine") == 0
+    assert managed("create", "machine") == 0
+    assert calls == ["admit", "withdraw"]
+    assert not environment.requests

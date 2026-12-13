@@ -9,7 +9,7 @@ import httpx
 import pytest
 import yaml
 
-from talos import cli
+from talos import cli, targets
 
 
 @pytest.fixture
@@ -40,6 +40,8 @@ def environment(tmp_path, monkeypatch):
     path = tmp_path / "config.yml"
     path.write_text(yaml.safe_dump(config))
     state.path, state.config = path, config
+    monkeypatch.setattr(cli, "CONFIG_PATH", path)
+    monkeypatch.setattr(targets, "require_commands", lambda atlas, names: None)
 
     def get_many(names):
         assert names == list(cli.SECRET_NAMES)

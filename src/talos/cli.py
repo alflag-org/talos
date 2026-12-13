@@ -2,8 +2,10 @@
 
 import argparse
 import fcntl
+import json
 import sys
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
 
 from atlas_core.secrets import (
@@ -12,15 +14,19 @@ from atlas_core.secrets import (
     load_provider,
 )
 
+from . import guests
+from .cloud import allocation
 from .config import load_config
 from .errors import AuthenticationError, ConfigurationError, SynchronizationError
 from .http import client
 from .proxmox import Proxmox
-from .recipes import RECIPES
+from .recipes import ACTIONS, HostRecipe
 from .registry import Registry
 from .runner import Deferred, Run
 from .sync import apply, display_plan, plan
-from .targets import Target, resolve
+from .targets import resolve
+
+CONFIG_PATH = Path("/etc/talos/config.yml")
 
 SECRET_NAMES = (
     "proxmox.api_token_id",
@@ -87,36 +93,28 @@ def sync_registry(config, values, emit, write, names):
             apply(changes, registry, emit)
 
 
-def arguments(command, recipe, argv):
+def arguments(command, argv):
     parser = argparse.ArgumentParser(prog=command, allow_abbrev=False)
-    parser.add_argument("--config", type=Path, default=Path("/etc/talos/config.yml"))
-    parser.add_argument("--provider", help="select a configured provider")
-    if command == "provider-status":
-        parser.set_defaults(apply=False)
+    if command == "host-ctl":
+        parser.add_argument("action", choices=ACTIONS)
+        parser.add_argument("host", metavar="HOST")
+        parser.set_defaults(config=CONFIG_PATH, provider=None, apply=True)
     else:
-        parser.add_argument(
-            "--apply", action="store_true", help="apply changes (default: preview)"
-        )
-    if recipe and recipe.target != "cluster":
-        parser.add_argument(
-            "name", metavar="TEMPLATE" if recipe.target == "template" else "HOST"
-        )
-        if recipe.target == "service":
-            parser.add_argument("service", metavar="SERVICE")
-        if recipe.target == "destructive":
+        parser.set_defaults(host=None, apply=False)
+        parser.add_argument("--config", type=Path, default=CONFIG_PATH)
+        parser.add_argument("--provider")
+        if command == "image-prepare":
+            parser.add_argument("name", metavar="TEMPLATE")
+        if command != "provider-status":
             parser.add_argument(
-                "--confirm",
-                metavar="CLUSTER/NODE/VMID/UUID",
-                help="exact target ID from the preview, required with --apply",
+                "--apply", action="store_true", help="apply changes (default: preview)"
             )
     return parser.parse_args(argv)
 
 
 def main(command, argv=None):
+    args = arguments(command, argv)
     registry = command == "registry-sync"
-    recipe = None if registry else RECIPES[command]
-    args = arguments(command, recipe, argv)
-    write = args.apply
     values = {}
 
     def emit(message, file=None):
@@ -126,36 +124,57 @@ def main(command, argv=None):
         print(message, file=file)
 
     try:
-        with exclusive(args.config, write and not registry), ExitStack() as stack:
+        with exclusive(args.config, args.apply and not registry), ExitStack() as stack:
             config = load_config(
-                args.config, provider=args.provider, registry_required=registry
+                args.config,
+                host=args.host,
+                provider=args.provider,
+                registry_required=registry,
             )
             if registry:
                 names = [
                     f"{config.provider}.api_token_{field}" for field in ("id", "secret")
                 ] + list(SECRET_NAMES[2:])
                 values = credentials(names)
-                sync_registry(config, values, emit, write, names)
+                sync_registry(config, values, emit, args.apply, names)
                 return 0
-            target, host, services = resolve(config, recipe, args)
-            api = None
-            if config.kind == "proxmox":
-                role = recipe.token if write else "api"
+
+            @cache
+            def api(role):
                 names = [
                     f"{config.provider}.{role}_token_{field}"
                     for field in ("id", "secret")
                 ]
-                values = credentials(names)
+                values.update(credentials(names))
                 session = stack.enter_context(
                     client(config.proxmox_url, authorization(values, names))
                 )
-                api = Proxmox(session, config.tls_server_name)
-            run = Run(preview=not write, emit=emit)
-            inputs = Target.bind(config, api, target, host, services, args)
-            emit(
-                f"{command} provider={config.provider} target={host.external_id if host else config.scope}"
-            )
-            recipe.execute(run, inputs)
+                return Proxmox(session, config.tls_server_name)
+
+            run = Run(preview=not args.apply, emit=emit)
+            if command == "host-ctl":
+                host, services = resolve(config, args.action, args.host)
+                emit(
+                    f"{args.action} {host.name} provider={config.provider} target={host.external_id}"
+                )
+                recipe = HostRecipe(run, config, host, services, api)
+                recipe.execute(args.action)
+            elif config.kind != "proxmox":
+                raise ConfigurationError("operation requires a Proxmox provider")
+            elif command == "provider-status":
+                with run.step("provider.status"):
+                    emit(
+                        json.dumps(
+                            guests.status(api("api"), config.scope), sort_keys=True
+                        )
+                    )
+            elif command == "image-prepare":
+                image = allocation(config.cloud, "template", args.name)
+                guests.prepare_image(
+                    run, api("template" if args.apply else "api"), config.scope, image
+                )
+            else:
+                raise ConfigurationError("unknown command")
         return 0
     except Deferred:
         emit("Remaining steps not evaluated")
