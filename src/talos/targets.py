@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from uuid import UUID
 
-from .cloud import VM, allocation
+from .cloud import VM, allocations
 from .errors import ConfigurationError
 from .services import (
     AtlasService,
@@ -54,7 +54,9 @@ def resolve(config, action, name):
             )
         host = managed_host(config, name)
     else:
-        vm = allocation(config.cloud, "vm", name)
+        vm = allocations(config.cloud).get(name)
+        if not isinstance(vm, VM):
+            raise ConfigurationError("invalid VM allocation")
         host = Host(
             name,
             f"{config.scope}/{vm.template.node}/{vm.vmid}",

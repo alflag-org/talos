@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .errors import SynchronizationError
+from .guests import check, cluster_quorum
 from .registry import record_id
 
 STATES = ("CREATE", "UPDATE", "UNCHANGED", "MISSING")
@@ -163,7 +164,7 @@ def display_plan(changes, emit):
         emit("Warning: MISSING assets are retained; no deletion is performed.")
 
 
-def apply(changes, registry, emit):
+def apply(changes, registry, run):
     created, updated = 0, 0
     host_ids = {
         change.source_id: change.identifier
@@ -186,7 +187,13 @@ def apply(changes, registry, emit):
                 if change.host_source_id not in host_ids:
                     raise SynchronizationError("host Device was not created")
                 fields["host_device_id"] = host_ids[change.host_source_id]
-            identifier = registry.write(change.resource, fields, change.identifier)
+            identifier = run.write(
+                f"{change.state} {change.source_id}",
+                registry.write,
+                change.resource,
+                fields,
+                change.identifier,
+            )
             if change.resource == "devices":
                 host_ids[change.source_id] = identifier
             if change.state == "CREATE":
@@ -194,6 +201,33 @@ def apply(changes, registry, emit):
             else:
                 updated += 1
     except Exception:
-        emit(f"\nApplying:\n  created={created} updated={updated} failed=1")
+        run.emit(f"\nApplying:\n  created={created} updated={updated} failed=1")
         raise
-    emit(f"\nApplying:\n  created={created} updated={updated} failed=0")
+    run.emit(f"\nApplying:\n  created={created} updated={updated} failed=0")
+
+
+def synchronize(settings, registry, api, run):
+    """Validate every source and its destination before the first Registry write."""
+    with run.step("registry.locations"):
+        locations = registry.location_ids(settings.locations)
+    batches = {}
+    for name, location_id in locations.items():
+        with run.step(f"registry.{name}.read"):
+            source = api(name, "api")
+            scope = settings.providers[name].scope
+            check(cluster_quorum(source, scope), "registry source has no quorum")
+            nodes, guests = source.assets()
+            filters = {"source": "proxmox", "source_scope": scope}
+            batches[name] = plan(
+                nodes,
+                guests,
+                registry.list("devices", **filters),
+                registry.list("virtual-machines", **filters),
+                scope,
+                location_id,
+            )
+    for name, changes in batches.items():
+        with run.step(f"registry.{name}.sync"):
+            run.emit(f"SYNC {name} -> {settings.locations[name]}")
+            display_plan(changes, run.emit)
+            apply(changes, registry, run)

@@ -62,17 +62,17 @@ class Registry:
             if not page["items"] or offset > expected_total or offset > 1_000_000:
                 raise SynchronizationError("Registry pagination is incomplete")
 
-    def location_id(self, slug):
-        matches = [
-            location
-            for location in self.list("locations")
-            if location.get("slug") == slug
-        ]
-        if len(matches) != 1:
-            raise ConfigurationError(
-                "registry.location must identify one existing Location"
-            )
-        return matches[0]["id"]
+    def location_ids(self, locations):
+        records = self.list("locations")
+        result = {}
+        for provider, slug in locations.items():
+            matches = [row["id"] for row in records if row.get("slug") == slug]
+            if len(matches) != 1:
+                raise ConfigurationError(
+                    "each registry location must identify one existing Location"
+                )
+            result[provider] = matches[0]
+        return result
 
     def write(self, resource, fields, identifier=None):
         if resource not in {"devices", "virtual-machines"}:

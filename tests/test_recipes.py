@@ -43,9 +43,9 @@ def test_command_paths_match_their_recipes(monkeypatch, capsys):
     }
     assert entries.keys() == {
         "host-ctl",
-        "provider-status",
-        "image-prepare",
-        "registry-sync",
+        "provider-ctl",
+        "image-ctl",
+        "registry-ctl",
     }
     for name, path in entries.items():
         monkeypatch.setattr(sys, "argv", [str(path), "--help"])
@@ -171,7 +171,7 @@ def test_haproxy_checks_identity_and_waits_for_stable_health(monkeypatch):
 
 def test_workflow_stops_on_error_and_rejects_duplicate_steps():
     events = []
-    run = Run(preview=False, emit=events.append)
+    run = Run(emit=events.append)
     with pytest.raises(RuntimeError):
         with run.step("application.install"):
             raise RuntimeError("private")

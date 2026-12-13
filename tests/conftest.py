@@ -15,7 +15,9 @@ from talos import cli, targets
 @pytest.fixture
 def environment(tmp_path, monkeypatch):
     source = json.loads((Path(__file__).parent / "fixtures/proxmox.json").read_text())
+    names = (*cli.token_names("proxmox", "api"), *cli.REGISTRY_SECRETS)
     state = SimpleNamespace(
+        names=names,
         source=source,
         records={
             "locations": [{"id": str(UUID(int=1)), "name": "Lab", "slug": "lab"}],
@@ -23,7 +25,7 @@ def environment(tmp_path, monkeypatch):
             "virtual-machines": [],
         },
         requests=[],
-        values={name: secrets.token_hex(20) for name in cli.SECRET_NAMES},
+        values={name: secrets.token_hex(20) for name in names},
         failure=None,
     )
     config = {
@@ -35,7 +37,10 @@ def environment(tmp_path, monkeypatch):
                 "tls_server_name": "pve.example.org",
             }
         },
-        "registry": {"url": "https://registry.example.org", "location": "lab"},
+        "registry": {
+            "url": "https://registry.example.org",
+            "locations": {"proxmox": "lab"},
+        },
     }
     path = tmp_path / "config.yml"
     path.write_text(yaml.safe_dump(config))
@@ -44,7 +49,7 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(targets, "require_commands", lambda atlas, names: None)
 
     def get_many(names):
-        assert names == list(cli.SECRET_NAMES)
+        assert names == list(state.names)
         return state.values
 
     state.provider = SimpleNamespace(get_many=get_many)
@@ -60,13 +65,18 @@ def environment(tmp_path, monkeypatch):
         if request.url.host == "pve.example.internal":
             assert (
                 request.headers["Authorization"]
-                == f"PVEAPIToken={state.values[cli.SECRET_NAMES[0]]}={state.values[cli.SECRET_NAMES[1]]}"
+                == f"PVEAPIToken={state.values[state.names[0]]}={state.values[state.names[1]]}"
             )
             assert request.extensions["sni_hostname"] == "pve.example.org"
             assert request.method == "GET"
             if route == "/api2/json/access/permissions":
                 return httpx.Response(
                     200, json={"data": {"/": {"Sys.Audit": 1, "VM.Audit": 1}}}
+                )
+            if route == "/api2/json/cluster/status":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"type": "cluster", "name": "demo", "quorate": 1}]},
                 )
             if route == "/api2/json/cluster/resources":
                 return httpx.Response(200, json={"data": state.source["resources"]})
@@ -76,12 +86,9 @@ def environment(tmp_path, monkeypatch):
                 200, json={"data": state.source["configs"][f"{kind}:{vmid}"]}
             )
         assert request.url.host == "registry.example.org"
+        assert request.headers["CF-Access-Client-Id"] == state.values[state.names[2]]
         assert (
-            request.headers["CF-Access-Client-Id"] == state.values[cli.SECRET_NAMES[2]]
-        )
-        assert (
-            request.headers["CF-Access-Client-Secret"]
-            == state.values[cli.SECRET_NAMES[3]]
+            request.headers["CF-Access-Client-Secret"] == state.values[state.names[3]]
         )
         resource = route.split("/")[3]
         records = state.records[resource]
@@ -132,7 +139,7 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "client", client)
 
     def run(*arguments):
-        return cli.main("registry-sync", ["--config", str(path), *arguments])
+        return cli.main("registry-ctl", ["sync", *arguments])
 
     state.run = run
     state.snapshot = lambda: copy.deepcopy(state.records)

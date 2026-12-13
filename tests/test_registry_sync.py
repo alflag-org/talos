@@ -18,12 +18,12 @@ def writes(environment):
     return [request for request in environment.requests if request.method != "GET"]
 
 
-def test_read_only_plan_normalizes_guests_and_excludes_templates(environment, capsys):
+def test_sync_normalizes_guests_and_excludes_templates(environment, capsys):
     assert environment.run() == 0
     output = capsys.readouterr().out
     assert "create=3 update=0 unchanged=0 missing=0" in output
     assert "qemu:900" not in output
-    assert not writes(environment)
+    assert len(writes(environment)) == 3
     qemu = normalize_guest(
         environment.source["resources"][1], environment.source["configs"]["qemu:101"]
     )
@@ -35,7 +35,7 @@ def test_read_only_plan_normalizes_guests_and_excludes_templates(environment, ca
 
 
 def test_apply_creates_devices_before_guests_and_converges(environment, capsys):
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     created = writes(environment)
     assert [request.url.path for request in created] == [
         "/api/v1/devices",
@@ -52,7 +52,7 @@ def test_apply_creates_devices_before_guests_and_converges(environment, capsys):
         "lxc:102",
     }
     environment.requests.clear()
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     assert not writes(environment)
     assert "create=0 update=0 unchanged=3 missing=0" in capsys.readouterr().out
 
@@ -60,7 +60,7 @@ def test_apply_creates_devices_before_guests_and_converges(environment, capsys):
 def test_rename_updates_only_managed_changes_and_missing_is_retained(
     environment, capsys
 ):
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     vm = next(
         record
         for record in environment.records["virtual-machines"]
@@ -69,16 +69,12 @@ def test_rename_updates_only_managed_changes_and_missing_is_retained(
     vm.update(name="old-name", memory_mb=2048, description="Keep operator notes")
     stale = {**vm, "id": str(UUID(int=900)), "source_id": "qemu:999", "name": "retired"}
     environment.records["virtual-machines"].append(stale)
-    original = environment.snapshot()
     environment.requests.clear()
     assert environment.run() == 0
-    assert environment.records == original
     output = capsys.readouterr().out
     assert "update=1 unchanged=2 missing=1" in output
     assert "name: old-name -> app-a" in output
     assert "memory_mb: 2048 -> 4096" in output
-    assert not writes(environment)
-    assert environment.run("--apply") == 0
     patches = writes(environment)
     assert len(patches) == 1 and patches[0].method == "PATCH"
     assert json.loads(patches[0].content) == {"name": "app-a", "memory_mb": 4096}
@@ -87,11 +83,11 @@ def test_rename_updates_only_managed_changes_and_missing_is_retained(
 
 
 def test_guest_migration_references_new_node_uuid(environment):
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     environment.source["resources"].append({"type": "node", "node": "pve-b"})
     environment.source["resources"][1]["node"] = "pve-b"
     environment.requests.clear()
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     node = next(
         record for record in environment.records["devices"] if record["name"] == "pve-b"
     )
@@ -116,7 +112,7 @@ def test_other_scope_and_unowned_records_are_not_adopted(environment):
         },
     ]
     original = environment.snapshot()
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     assert environment.records["devices"][:2] == original["devices"]
     assert len(environment.records["devices"]) == 3
 
@@ -129,17 +125,17 @@ def test_invalid_source_fails_before_writes(environment, damage):
         environment.source["resources"][1]["node"] = "unknown"
     else:
         environment.source["resources"].append(environment.source["resources"][0])
-    assert environment.run("--apply") == 1
+    assert environment.run() == 1
     assert not writes(environment)
 
 
 def test_duplicate_registry_identity_is_rejected(environment):
-    assert environment.run("--apply") == 0
+    assert environment.run() == 0
     environment.records["devices"].append(
         {**environment.records["devices"][0], "id": str(UUID(int=900))}
     )
     environment.requests.clear()
-    assert environment.run("--apply") == 1
+    assert environment.run() == 1
     assert not writes(environment)
 
 
@@ -158,24 +154,24 @@ def test_registry_reads_all_pages(environment, capsys):
     pages = [
         request
         for request in environment.requests
-        if request.url.path == "/api/v1/devices"
+        if request.method == "GET" and request.url.path == "/api/v1/devices"
     ]
     assert [request.url.params["offset"] for request in pages] == ["0", "200"]
     assert "missing=201" in capsys.readouterr().out
-    assert not writes(environment)
+    assert len(writes(environment)) == 3
 
 
 @pytest.mark.parametrize("status", [401, 403, 302])
 def test_authentication_and_redirects_fail_without_following_or_writes(
     environment, status, capsys
 ):
-    secret = environment.values[cli.SECRET_NAMES[0]]
+    secret = environment.values[environment.names[0]]
     environment.failure = lambda request: httpx.Response(
         status,
         json={"message": secret},
         headers={"Location": "https://untrusted.example/"},
     )
-    assert environment.run("--apply") == 2
+    assert environment.run() == 2
     output = capsys.readouterr()
     assert secret not in output.out + output.err
     assert len(environment.requests) == 1
@@ -186,7 +182,7 @@ def test_authentication_and_redirects_fail_without_following_or_writes(
 def test_source_failures_are_sanitized_and_never_become_missing(
     environment, failure, capsys, caplog
 ):
-    secret = environment.values[cli.SECRET_NAMES[1]]
+    secret = environment.values[environment.names[1]]
 
     def fail(request):
         if "/lxc/102/config" not in request.url.path:
@@ -200,7 +196,7 @@ def test_source_failures_are_sanitized_and_never_become_missing(
         return httpx.Response(500, text=secret)
 
     environment.failure = fail
-    assert environment.run("--apply") == 1
+    assert environment.run() == 1
     output = capsys.readouterr()
     assert "MISSING" not in output.out
     assert secret not in output.out + output.err + caplog.text
@@ -209,12 +205,12 @@ def test_source_failures_are_sanitized_and_never_become_missing(
 
 def test_secret_resolution_failure_prevents_any_api_call(environment, capsys):
     def fail(names):
-        raise SecretResolutionError(environment.values[cli.SECRET_NAMES[0]])
+        raise SecretResolutionError(environment.values[environment.names[0]])
 
     environment.provider.get_many = fail
-    assert environment.run("--apply") == 2
+    assert environment.run() == 2
     assert not environment.requests
-    assert environment.values[cli.SECRET_NAMES[0]] not in capsys.readouterr().err
+    assert environment.values[environment.names[0]] not in capsys.readouterr().err
 
 
 def test_unknown_write_outcome_stops_and_is_observed_on_next_run(environment, capsys):
@@ -223,39 +219,39 @@ def test_unknown_write_outcome_stops_and_is_observed_on_next_run(environment, ca
             environment.records["devices"].append(
                 {"id": str(UUID(int=42)), **json.loads(request.content)}
             )
-            raise httpx.ReadTimeout(environment.values[cli.SECRET_NAMES[1]])
+            raise httpx.ReadTimeout(environment.values[environment.names[1]])
         return None
 
     environment.failure = fail
-    assert environment.run("--apply") == 1
+    assert environment.run() == 1
     assert len(writes(environment)) == 1
     assert "write outcome unknown" in capsys.readouterr().err
     environment.failure = None
     environment.requests.clear()
     assert environment.run() == 0
     assert "create=2 update=0 unchanged=1" in capsys.readouterr().out
-    assert not writes(environment)
+    assert [r.url.path for r in writes(environment)] == ["/api/v1/virtual-machines"] * 2
 
 
 def test_partial_apply_reports_success_count_and_stops(environment, capsys):
     def fail(request):
         if request.method == "POST" and request.url.path.endswith("virtual-machines"):
             return httpx.Response(
-                409, json={"message": environment.values[cli.SECRET_NAMES[1]]}
+                409, json={"message": environment.values[environment.names[1]]}
             )
         return None
 
     environment.failure = fail
-    assert environment.run("--apply") == 1
+    assert environment.run() == 1
     assert len(writes(environment)) == 2
     output = capsys.readouterr()
     assert "created=1 updated=0 failed=1" in output.out
-    assert environment.values[cli.SECRET_NAMES[1]] not in output.err
+    assert environment.values[environment.names[1]] not in output.err
 
 
 def test_known_secrets_in_asset_output_are_redacted(environment, capsys):
     environment.source["configs"]["qemu:101"]["name"] = environment.values[
-        cli.SECRET_NAMES[0]
+        environment.names[0]
     ]
     assert environment.run() == 0
     output = capsys.readouterr()
@@ -266,16 +262,16 @@ def test_known_secrets_in_asset_output_are_redacted(environment, capsys):
 
 
 def test_missing_location_fails_before_secrets_or_network(environment):
-    del environment.config["registry"]["location"]
+    del environment.config["registry"]["locations"]
     environment.path.write_text(yaml.safe_dump(environment.config))
     assert environment.run() == 2
     assert not environment.requests
 
 
 def test_unknown_location_does_not_create_it(environment):
-    environment.config["registry"]["location"] = "unknown"
+    environment.config["registry"]["locations"]["proxmox"] = "unknown"
     environment.path.write_text(yaml.safe_dump(environment.config))
-    assert environment.run("--apply") == 2
+    assert environment.run() == 2
     assert len(environment.requests) == 1
     assert not writes(environment)
 
@@ -297,7 +293,7 @@ def test_invalid_configuration_is_not_reflected(environment, config, capsys):
 
 def test_help_needs_no_configuration_secrets_or_network(environment):
     with pytest.raises(SystemExit) as result:
-        cli.main("registry-sync", ["--help"])
+        cli.main("registry-ctl", ["--help"])
     assert result.value.code == 0
     assert not environment.requests
 
@@ -356,7 +352,7 @@ def test_restricted_proxmox_token_cannot_produce_a_partial_plan(environment):
         return None
 
     environment.failure = fail
-    assert environment.run("--apply") == 2
+    assert environment.run() == 2
     assert not writes(environment)
 
 
@@ -430,3 +426,86 @@ def test_tls_server_name_verifies_certificate_and_rejects_wrong_name(
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("failure", [None, "cluster", "quorum", "credentials"])
+def test_registry_preflights_all_mapped_providers_before_first_write(
+    environment, failure
+):
+    config = environment.config
+    config["providers"]["west"] = {
+        "type": "proxmox",
+        "cluster": "west-cluster",
+        "url": "https://west.example",
+    }
+    config["providers"]["other"] = {
+        "type": "proxmox",
+        "cluster": "ignored",
+        "url": "https://other.example",
+    }
+    config["registry"]["locations"]["west"] = "west-site"
+    environment.records["locations"].append(
+        {"id": str(UUID(int=32)), "slug": "west-site"}
+    )
+    environment.path.write_text(yaml.safe_dump(config))
+    keys = cli.token_names("west", "api")
+    environment.values.update(dict(zip(keys, ["west-id", "west-secret"], strict=True)))
+
+    def resolve(names):
+        assert set(names) == set(environment.values)
+        if failure == "credentials":
+            raise SecretResolutionError("failed")
+        return environment.values
+
+    environment.provider.get_many = resolve
+
+    def west(request):
+        if request.url.host != "west.example":
+            return None
+        assert request.headers["Authorization"] == "PVEAPIToken=west-id=west-secret"
+        fixtures = {
+            "/api2/json/cluster/status": [
+                {
+                    "type": "cluster",
+                    "name": "wrong" if failure == "cluster" else "west-cluster",
+                    "quorate": int(failure != "quorum"),
+                }
+            ],
+            "/api2/json/access/permissions": {"/": {"VM.Audit": 1, "Sys.Audit": 1}},
+            "/api2/json/cluster/resources": [{"type": "node", "node": "pve-a"}],
+        }
+        return httpx.Response(200, json={"data": fixtures[request.url.path]})
+
+    environment.failure = west
+    if failure:
+        assert environment.run() == (2 if failure == "credentials" else 1)
+        assert not writes(environment)
+        if failure == "credentials":
+            assert not environment.requests
+        return
+    assert environment.run() == 0
+    assert {
+        r["source_scope"]: r["location_id"] for r in environment.records["devices"]
+    } == {"demo": str(UUID(int=1)), "west-cluster": str(UUID(int=32))}
+    assert all(r.url.host != "other.example" for r in environment.requests)
+    environment.requests.clear()
+    assert environment.run() == 0
+    assert not writes(environment)
+
+
+@pytest.mark.parametrize(
+    "locations", [{}, {"typo": "lab"}, {"proxmox": "bad slug"}, {"physical": "lab"}]
+)
+def test_unmapped_or_invalid_sources_are_never_synced(environment, locations):
+    environment.config["registry"]["locations"] = locations
+    environment.config["providers"]["physical"] = {"type": "managed", "machines": {}}
+    environment.path.write_text(yaml.safe_dump(environment.config))
+    assert environment.run() == 2
+    assert not environment.requests
+
+
+def test_registry_and_image_writes_respect_the_host_recipe_lock(environment):
+    with cli.exclusive(environment.path, True):
+        assert environment.run() == 1
+        assert cli.main("image-ctl", ["delete", "example"]) == 1
+    assert not environment.requests

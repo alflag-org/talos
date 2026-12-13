@@ -15,9 +15,13 @@ def check(condition, message):
         raise SynchronizationError(message)
 
 
-def status(api, scope):
+def cluster_quorum(api, scope):
     cluster = [c for c in api.get("/cluster/status") if c["type"] == "cluster"]
     check(len(cluster) == 1 and cluster[0]["name"] == scope, "unexpected PVE cluster")
+    return cluster[0].get("quorate") == 1
+
+
+def status(api, scope):
     fields = {
         "type",
         "node",
@@ -33,7 +37,7 @@ def status(api, scope):
     }
     return {
         "cluster": scope,
-        "quorate": cluster[0].get("quorate") == 1,
+        "quorate": cluster_quorum(api, scope),
         "resources": [
             {k: v for k, v in row.items() if k in fields} for row in api.resources()
         ],
@@ -82,7 +86,8 @@ def match(guests, target, node):
     return True
 
 
-def check_conflicts(api, guests, target):
+def check_conflicts(api, guests, target, volumes=()):
+    consumers = set()
     address = target.address.split("/")[0] if isinstance(target, VM) else None
     for row in guests:
         kind, vmid = row["type"], positive(row["vmid"])
@@ -92,6 +97,12 @@ def check_conflicts(api, guests, target):
         for current in (1, 0):
             conf = api.get(f"/nodes/{node}/{kind}/{vmid}/config", current=current)
             for key, value in conf.items():
+                if (
+                    volumes
+                    and isinstance(value, str)
+                    and any(v in value for v in volumes)
+                ):
+                    consumers.add(f"{kind}:{vmid}")
                 if address and re.fullmatch(r"(?:ipconfig|net)\d+", key):
                     ip = properties(value).get("ip", "").split("/")[0]
                     check(
@@ -99,6 +110,7 @@ def check_conflicts(api, guests, target):
                     )
             name = conf.get("name", conf.get("hostname", ""))
             check(name.lower() != target.name, "guest name conflict")
+    return sorted(consumers)
 
 
 def volume(config, key):
@@ -133,7 +145,13 @@ def verify(api, target, image, *, creating=False):
     )
     description = config.get("description", "").strip()
     expected = identity(target)
-    if isinstance(target, VM):
+    if isinstance(target, Template):
+        check(
+            re.fullmatch(expected + r"-import-[1-9]\d*-[1-9]\d*", description),
+            "template identity or import evidence differs",
+        )
+        expected = description
+    else:
         if creating:
             expected += "-initializing"
         elif description != expected:
@@ -191,7 +209,7 @@ def verify(api, target, image, *, creating=False):
             and unquote(config.get("sshkeys", "")).strip() == target.ssh_key,
             "existing VM configuration differs, manual review required",
         )
-    if creating:
+    if creating or isinstance(target, Template):
         check(
             api.get(path + "/status/current")["status"] == "stopped",
             "guest is not stopped",
@@ -208,52 +226,6 @@ def capacity(stores, name, content, size):
         and matches[0].get("avail", 0) >= size,
         f"check {name} storage, content type and free space",
     )
-
-
-def create_template(run, api, image, root, filename):
-    node = image.node
-    with run.step("image.download"):
-        run.write(
-            f"CREATE template {image.name} {image.url} sha256={image.sha256} storage={image.storage}",
-            task,
-            api,
-            node,
-            f"{root}/storage/{image.import_storage}/download-url",
-            content="import",
-            filename=filename,
-            url=image.url,
-            checksum=image.sha256,
-            **{"checksum-algorithm": "sha256", "verify-certificates": 1},
-        )
-    with run.step("image.import"):
-        run.write(
-            "import verified disk",
-            task,
-            api,
-            node,
-            root + "/qemu",
-            vmid=image.vmid,
-            name=image.name,
-            description=identity(image),
-            ostype="l26",
-            scsihw="virtio-scsi-pci",
-            scsi0=f"{image.storage}:0,import-from={image.import_storage}:import/{filename}",
-            ide2=f"{image.storage}:cloudinit",
-            boot="order=scsi0",
-            agent=1,
-            serial0="socket",
-            vga="serial0",
-        )
-        verify(api, image, image, creating=True)
-    with run.step("image.convert"):
-        run.write(
-            "convert offline image",
-            task,
-            api,
-            node,
-            f"{root}/qemu/{image.vmid}/template",
-        )
-        verify(api, image, image)
 
 
 def clone(run, api, scope, vm, root, resume, enroll):
@@ -329,8 +301,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
         )
 
 
-def inspect_target(api, scope, target):
-    image = target if isinstance(target, Template) else target.template
+def cluster_guests(api, scope, image):
     cluster = status(api, scope)
     rows = cluster["resources"]
     check(cluster["quorate"], "cluster has no quorum")
@@ -339,39 +310,14 @@ def inspect_target(api, scope, target):
         == ["online"],
         "target node is missing or offline",
     )
-    guests = [r for r in rows if r["type"] in ("lxc", "qemu")]
-    exists = match(guests, target, image.node)
+    return [r for r in rows if r["type"] in ("lxc", "qemu")]
+
+
+def inspect_target(api, scope, target):
+    guests = cluster_guests(api, scope, target.template)
+    exists = match(guests, target, target.template.node)
     check_conflicts(api, guests, target)
     return guests, exists
-
-
-def prepare_image(run, api, scope, image):
-    root = f"/nodes/{image.node}"
-    with run.step("placement.image"):
-        _, exists = inspect_target(api, scope, image)
-        if exists:
-            verify(api, image, image)
-            run.emit(f"UNCHANGED {image.name}")
-            return
-    with run.step("image.capacity"):
-        stores = api.get(root + "/storage")
-        filename = preflight_image(api, image, root, stores)
-    create_template(run, api, image, root, filename)
-    run.emit(f"CREATED {image.name}")
-
-
-def preflight_image(api, image, root, stores):
-    capacity(stores, image.storage, "images", 5 * 1024**3)
-    capacity(stores, image.import_storage, "import", 1024**3)
-    filename = f"fedora-{image.vmid}-{image.sha256}.qcow2"
-    content = api.get(
-        f"{root}/storage/{image.import_storage}/content", content="import"
-    )
-    check(
-        not any(row["volid"].endswith("/" + filename) for row in content),
-        "import already present, inspect the previous operation",
-    )
-    return filename
 
 
 class Guest:
@@ -384,7 +330,7 @@ class Guest:
         self.node = allocation.template.node
         self.path = f"/nodes/{self.node}/qemu/{allocation.vmid}"
 
-    def ensure(self, run, *, template_api, enroll, before_clone):
+    def ensure(self, run, *, template, enroll, before_clone):
         api, vm, image = self.api, self.vm, self.vm.template
         root = f"/nodes/{self.node}"
         with run.step("placement.vm"):
@@ -401,10 +347,10 @@ class Guest:
                 # Resume only a verified offline clone with the original marker.
                 verify(api, vm, image, creating=True)
         missing_image = not match(guests, image, self.node)
-        image_api = template_api() if missing_image else None
+        recipe = template() if missing_image else None
         before_clone()
         if missing_image:
-            prepare_image(run, image_api, self.scope, image)
+            recipe.create(run)
             with run.step("placement.revalidate"):
                 guests, present = inspect_target(api, self.scope, vm)
                 check(

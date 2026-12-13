@@ -7,7 +7,9 @@ import pytest
 import yaml
 
 from talos import cli, guests, lifecycle, recipes
+from talos.cloud import allocations
 from talos.errors import SynchronizationError
+from talos.images import import_id
 
 KEY = (
     "ssh-ed25519 "
@@ -61,6 +63,10 @@ class Cluster:
         self.exitstatus = "OK"
         self.running = False
         self.imports = []
+        self.volumes = []
+        self.snapshots = [{"name": "current", "digest": "first", "running": 0}]
+        self.storage_access = {"Datastore.Allocate": 0}
+        self.template_access = {"VM.Allocate": 0}
         self.requests = []
         self.secrets = []
         self.available = 100 * 1024**3
@@ -82,6 +88,10 @@ class Cluster:
 
     def read(self, path, params):
         if path == "/access/permissions":
+            if params["path"].startswith("/storage/"):
+                return {params["path"]: self.storage_access}
+            if params["path"].startswith("/vms/"):
+                return {params["path"]: self.template_access}
             assert params["path"] == "/"
             return {"/": {"Sys.Audit": 1, "VM.Audit": 1}}
         if path == "/cluster/status":
@@ -104,7 +114,9 @@ class Cluster:
                 },
             ]
         if path.endswith("/content"):
-            return self.imports
+            return self.imports if params["content"] == "import" else self.volumes
+        if path.endswith("/snapshot"):
+            return self.snapshots
         if path.endswith("/network"):
             return [{"iface": "vnet1", "active": "1"}]
         if path.endswith("/pending"):
@@ -112,14 +124,25 @@ class Cluster:
         if path.endswith("/config"):
             return self.configs[int(path.split("/")[-2])]
         if path.endswith("/status/current"):
-            return {"status": "running" if self.running else "stopped"}
+            return {
+                "status": "running" if self.running and "/110/" in path else "stopped"
+            }
         if "/tasks/UPID:node1:" in path:
             return {"status": "stopped", "exitstatus": self.exitstatus}
         raise AssertionError(path)
 
     def write(self, path, data):
         if path.endswith("/download-url"):
-            self.imports.append({"volid": "local:import/" + data["filename"]})
+            self.imports.append(
+                {
+                    "volid": "local:import/" + data["filename"],
+                    "ctime": 1234,
+                    "size": 57200,
+                }
+            )
+        elif "/storage/local/content/" in path:
+            volid = path.split("/content/")[1]
+            self.imports = [r for r in self.imports if r["volid"] != volid]
         elif path.endswith("/qemu") or path.endswith("/clone"):
             vmid = int(data.get("vmid", data.get("newid")))
             self.rows.append(
@@ -132,10 +155,17 @@ class Cluster:
                 "smbios1": "uuid=" + UUID,
                 "digest": "first",
                 "scsi0": "fast:disk,size=5G",
-                "ide2": "fast:vm-110-cloudinit,media=cdrom",
+                "ide2": f"fast:vm-{vmid}-cloudinit,media=cdrom",
             }
         elif path.endswith("/template"):
-            self.configs[9000]["template"] = 1
+            vmid = int(path.split("/")[-2])
+            self.configs[vmid].update(
+                template=1, scsi0=f"fast:{vmid}/base-{vmid}-disk-0.qcow2,size=5G"
+            )
+            for key in ("scsi0", "ide2"):
+                self.volumes.append(
+                    {"vmid": vmid, "volid": self.configs[vmid][key].split(",")[0]}
+                )
         elif path.endswith("/resize"):
             assert data["digest"] == "first"
             self.configs[110].update(
@@ -156,11 +186,13 @@ class Cluster:
         elif path.endswith("/status/shutdown"):
             assert data["forceStop"] == "0"
             self.running = False
-        elif path.endswith("/qemu/110"):
-            assert not self.running
+        elif "/qemu/" in path and path.split("/")[-1].isdigit():
+            vmid = int(path.split("/")[-1])
+            assert not self.running or vmid != 110
             assert data == {"purge": "0", "destroy-unreferenced-disks": "0"}
-            self.rows = [r for r in self.rows if r.get("vmid") != 110]
-            del self.configs[110]
+            self.rows = [r for r in self.rows if r.get("vmid") != vmid]
+            self.volumes = [r for r in self.volumes if r["vmid"] != vmid]
+            del self.configs[vmid]
         elif path.endswith("/status/start"):
             self.running = True
         else:
@@ -180,7 +212,7 @@ def pve(environment, monkeypatch):
 
     def run(command, *args):
         environment.path.write_text(yaml.safe_dump(environment.config))
-        if command in {"provider-status", "image-prepare"}:
+        if command in {"provider-ctl", "image-ctl", "registry-ctl"}:
             return cli.main(command, list(args))
         return cli.main("host-ctl", [command, *args])
 
@@ -198,15 +230,15 @@ def pve(environment, monkeypatch):
 
 
 def test_audit_and_status_need_no_registry_or_write_credentials(pve, capsys):
-    assert pve.run("provider-status") == 0
+    assert pve.run("provider-ctl", "status") == 0
     assert "hidden" not in capsys.readouterr().out
-    assert pve.run("image-prepare", "fc45") == 0
+    assert pve.run("image-ctl", "status") == 0
     assert not pve.writes
-    assert pve.secrets == [list(cli.SECRET_NAMES[:2])] * 2
+    assert pve.secrets == [cli.token_names("proxmox", "api")] * 2
 
 
 def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     download = pve.writes[0][2]
     assert download["verify-certificates"] == "1"
     assert download["checksum"] == "a" * 64
@@ -229,7 +261,7 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert len(pve.delegated) == 2
     pve.running = False
     assert pve.run("create", "worker") == 1
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     assert len(pve.writes) == 7
     assert not pve.running
     out = capsys.readouterr().out
@@ -274,7 +306,13 @@ def test_conflict_blocks_template_creation(pve, cause):
     elif cause == "capacity":
         pve.available = 0
     elif cause == "import":
-        pve.imports = [{"volid": f"local:import/fedora-9000-{'a' * 64}.qcow2"}]
+        pve.imports = [
+            {
+                "volid": import_id(allocations(pve.cloud)["fc45"]),
+                "size": 12,
+                "ctime": 10,
+            }
+        ]
     else:
         pve.rows.append(
             {
@@ -284,7 +322,7 @@ def test_conflict_blocks_template_creation(pve, cause):
                 "name": "fc45" if cause == "name" else "old",
             }
         )
-    assert pve.run("image-prepare", "fc45", "--apply") == 1
+    assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes
 
 
@@ -292,7 +330,7 @@ def test_conflict_blocks_template_creation(pve, cause):
     "cause", ["pending", "drift", "ip", "shrink", "network", "injected"]
 )
 def test_clone_refuses_unsafe_source_or_target(pve, cause):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     if cause == "pending":
         pve.pending = [{"key": "name", "pending": "new"}]
     elif cause == "drift":
@@ -311,7 +349,7 @@ def test_clone_refuses_unsafe_source_or_target(pve, cause):
 
 
 def test_address_reserved_while_cloning_leaves_an_offline_guest(pve, monkeypatch):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     write = pve.write
 
     def reserve(path, data):
@@ -339,18 +377,18 @@ def test_pending_rename_blocks_template_creation(pve, monkeypatch):
         return read(path, params)
 
     monkeypatch.setattr(pve, "read", pending)
-    assert pve.run("image-prepare", "fc45", "--apply") == 1
+    assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes
 
 
 def test_write_credentials_never_fall_back_to_audit(pve, environment):
     environment.provider.get_many = lambda names: {names[0]: "id"}
-    assert pve.run("image-prepare", "fc45", "--apply") == 2
+    assert pve.run("image-ctl", "create", "fc45") == 2
     assert not pve.requests
 
 
 def test_ambiguous_start_cannot_restart_a_previously_created_guest(pve, monkeypatch):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     write = pve.write
 
     def timeout(path, data):
@@ -367,8 +405,8 @@ def test_ambiguous_start_cannot_restart_a_previously_created_guest(pve, monkeypa
 
 def test_failed_download_never_retries_or_deletes(pve, capsys):
     pve.exitstatus = "error: token-secret"
-    assert pve.run("image-prepare", "fc45", "--apply") == 1
-    assert pve.run("image-prepare", "fc45", "--apply") == 1
+    assert pve.run("image-ctl", "create", "fc45") == 1
+    assert pve.run("image-ctl", "create", "fc45") == 1
     assert len(pve.writes) == 1
     assert "token-secret" not in capsys.readouterr().err
 
@@ -396,7 +434,15 @@ def test_unknown_task_outcome_has_a_deadline(monkeypatch):
         ("build", "worker"),
         ("plan", "worker"),
         ("stop",),
-        ("provider-status", "--apply"),
+        ("provider-ctl", "status", "--apply"),
+        ("provider-ctl", "status", "--provider", "proxmox"),
+        ("image-ctl", "status", "fc45"),
+        ("image-ctl", "create", "fc45", "--apply"),
+        ("image-ctl", "delete"),
+        ("image-ctl", "create", "fc45", "--config", "file"),
+        ("registry-ctl", "sync", "--apply"),
+        ("registry-ctl", "sync", "proxmox"),
+        ("registry-ctl", "plan"),
     ],
 )
 def test_rejects_extra_inputs_before_io(pve, args):
@@ -413,7 +459,7 @@ def test_delete_requires_independent_evidence(pve):
 
 @pytest.fixture
 def allocated(pve):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     assert pve.run("create", "worker") == 0
     pve.policy = pve.cloud["vms"]["worker"]["operations"]
     pve.writes.clear()
@@ -421,7 +467,7 @@ def allocated(pve):
 
 
 def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
-    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("image-ctl", "create", "fc45") == 0
     write = pve.write
 
     def lost(path, data):
@@ -805,3 +851,260 @@ def test_wrong_incarnation_cannot_reuse_pending_admission(web):
     web.unhealthy.clear()
     assert web.run("create", "worker") == 1
     assert not web.transitions
+
+
+def test_provider_status_all_or_one_without_physical_credentials(
+    pve, environment, capsys
+):
+    environment.config["providers"]["rack"] = {"type": "managed", "machines": {}}
+    assert pve.run("provider-ctl", "status", "rack") == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {
+            "type": "managed",
+            "provider": "rack",
+            "machines": [],
+            "observation": "declared",
+        }
+    ]
+    assert pve.run("provider-ctl", "status", "unknown") == 2
+    assert not pve.requests and not pve.secrets
+    for args in [("demo",), ("proxmox",), ()]:
+        assert pve.run("provider-ctl", "status", *args) == 0
+        output = json.loads(capsys.readouterr().out)
+        assert [r["provider"] for r in output] == (
+            ["proxmox"] if args else ["proxmox", "rack"]
+        )
+        assert output[0]["cluster"] == "demo"
+
+
+def test_generations_coexist_and_only_unused_placement_is_removed(pve, capsys):
+    assert pve.run("image-ctl", "create", "fc45") == 0
+    pve.cloud["templates"]["new"] = {
+        **pve.cloud["templates"]["fc45"],
+        "vmid": 9001,
+        "build": "1.5",
+        "sha256": "b" * 64,
+    }
+    assert pve.run("image-ctl", "create", "new") == 0
+    assert len(pve.imports) == 2
+    capsys.readouterr()
+    assert pve.run("image-ctl", "status") == 0
+    old, new = json.loads(capsys.readouterr().out)
+    assert old["hosts"] == ["worker"] and not new["hosts"]
+    assert old["state"] == new["state"] == "ready"
+    assert new["build"] == "1.5" and new["sha256"] == "b" * 64
+    pve.writes.clear()
+    pve.secrets.clear()
+    assert pve.run("image-ctl", "delete", "fc45") == 1
+    assert not pve.writes and not pve.secrets
+    assert pve.run("image-ctl", "delete", "new") == 0
+    assert pve.secrets[0] == cli.token_names("proxmox", "template_delete")
+    assert pve.run("image-ctl", "delete", "new") == 0
+    assert [w[0] for w in pve.writes] == ["DELETE", "DELETE"]
+    assert set(pve.configs) == {9000} and len(pve.imports) == 1
+    assert pve.run("image-ctl", "create", "fc45") == 0
+    assert len(pve.writes) == 2
+
+
+@pytest.fixture
+def unused(pve):
+    pve.cloud["vms"].clear()
+    assert pve.run("image-ctl", "create", "fc45") == 0
+    pve.writes.clear()
+    return pve
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "marker",
+        "template",
+        "snapshot",
+        "extra",
+        "pending",
+        "lock",
+        "protected",
+        "ctime",
+        "size",
+        "linked",
+        "orphan",
+        "disk",
+        "hidden",
+        "no-delete",
+        "running",
+    ],
+)
+def test_delete_refuses_conflicts_and_uncertain_ownership(unused, problem):
+    config = unused.configs[9000]
+    if problem == "marker":
+        config["description"] = "foreign"
+    elif problem == "template":
+        config["template"] = 0
+    elif problem == "snapshot":
+        unused.snapshots.append({"name": "saved"})
+    elif problem == "extra":
+        config["unused0"] = "fast:vm-9000-disk-2"
+    elif problem == "pending":
+        unused.pending.append({"key": "net0", "pending": "virtio"})
+    elif problem == "lock":
+        config["lock"] = "backup"
+    elif problem == "protected":
+        config["protection"] = 1
+    elif problem in ("ctime", "size"):
+        unused.imports[0][problem] += 1
+    elif problem == "linked":
+        unused.volumes.append(
+            {
+                "vmid": 123,
+                "volid": "fast:vm-123-disk-0",
+                "parent": "../9000/base-9000-disk-0.qcow2",
+            }
+        )
+    elif problem == "orphan":
+        unused.rows.pop()
+        unused.volumes.clear()
+    elif problem == "disk":
+        unused.volumes.pop()
+    elif problem == "hidden":
+        unused.storage_access = {}
+    elif problem == "no-delete":
+        unused.template_access = {}
+    elif problem == "running":
+        unused.snapshots[0]["running"] = 1
+    assert unused.run("image-ctl", "delete", "fc45") == (
+        2 if problem in ("hidden", "no-delete") else 1
+    )
+    assert not unused.writes
+
+
+def test_limited_audit_reports_incomplete_disk_visibility(unused, capsys):
+    capsys.readouterr()
+    unused.storage_access = {}
+    assert unused.run("image-ctl", "status") == 0
+    (result,) = json.loads(capsys.readouterr().out)
+    assert result["linked_volumes"] is None
+    assert not unused.writes
+
+
+@pytest.mark.parametrize("current", ["0", "1"])
+def test_external_consumer_blocks_delete_even_without_inventory(
+    unused, monkeypatch, current, capsys
+):
+    unused.rows.append({"type": "qemu", "node": "node1", "name": "peer", "vmid": 112})
+    read = unused.read
+
+    def consumer(path, params):
+        if path.endswith("/112/config"):
+            return (
+                {"scsi1": unused.configs[9000]["scsi0"]}
+                if params["current"] == current
+                else {}
+            )
+        return read(path, params)
+
+    monkeypatch.setattr(unused, "read", consumer)
+    capsys.readouterr()
+    assert unused.run("image-ctl", "status") == 0
+    assert json.loads(capsys.readouterr().out)[0]["references"] == ["qemu:112"]
+    assert unused.run("image-ctl", "delete", "fc45") == 1
+    assert not unused.writes
+
+
+def test_delete_rechecks_template_after_import_cleanup_and_converges(
+    unused, monkeypatch
+):
+    write = unused.write
+
+    def changed(path, form):
+        result = write(path, form)
+        unused.configs[9000]["digest"] = "changed"
+        unused.snapshots[0]["digest"] = "changed"
+        return result
+
+    monkeypatch.setattr(unused, "write", changed)
+    assert unused.run("image-ctl", "delete", "fc45") == 1
+    assert not unused.imports and 9000 in unused.configs
+    monkeypatch.setattr(unused, "write", write)
+    assert unused.run("image-ctl", "delete", "fc45") == 0
+    assert not unused.configs and len(unused.writes) == 2
+
+
+def test_image_generation_must_agree_before_any_api_operation(pve, environment):
+    other = {**pve.cloud["templates"]["fc45"], "build": "1.5"}
+    environment.config["providers"]["second"] = {
+        "type": "proxmox",
+        "url": "https://other.example",
+        "cluster": "other",
+        "cloud": {"templates": {"fc45": other}, "vms": {}},
+    }
+    assert pve.run("image-ctl", "create", "fc45") == 2
+    assert not pve.secrets and not pve.requests
+
+
+def test_no_images_is_a_valid_read_only_configuration(pve, capsys):
+    pve.cloud.update(templates={}, vms={})
+    assert pve.run("image-ctl", "status") == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert pve.run("image-ctl", "create", "missing") == 2
+    assert not pve.secrets and not pve.requests
+
+
+def test_image_placements_preflight_together_and_protect_all_references(
+    pve, environment
+):
+    other = Cluster()
+    pve.cloud["vms"].clear()
+    other.cloud["vms"].clear()
+    environment.config["providers"]["west"] = {
+        **environment.config["providers"]["proxmox"],
+        "cluster": "west-cluster",
+        "url": "https://west.example",
+        "cloud": other.cloud,
+    }
+
+    def route(request):
+        if request.url.host != "west.example":
+            return pve.handler(request)
+        if request.url.path.endswith("/cluster/status"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"type": "cluster", "name": "west-cluster", "quorate": 1}]
+                },
+            )
+        return other.handler(request)
+
+    environment.failure = route
+    other.available = 0
+    assert pve.run("image-ctl", "create", "fc45") == 1
+    assert not pve.writes and not other.writes
+    other.available = pve.available
+    assert pve.run("image-ctl", "create", "fc45") == 0
+    assert len(pve.writes) == len(other.writes) == 3
+    other.configs[9000]["protection"] = 1
+    assert pve.run("image-ctl", "delete", "fc45") == 1
+    assert len(pve.writes) == len(other.writes) == 3
+    del other.configs[9000]["protection"]
+    assert pve.run("image-ctl", "delete", "fc45") == 0
+    assert not pve.configs and not other.configs
+
+
+def test_orphaned_import_is_visible_and_never_adopted(pve, capsys):
+    pve.cloud["vms"].clear()
+    pve.exitstatus = "failure"
+    assert pve.run("image-ctl", "create", "fc45") == 1
+    capsys.readouterr()
+    assert pve.run("image-ctl", "status") == 0
+    assert json.loads(capsys.readouterr().out)[0]["state"] == "orphan"
+    assert pve.run("image-ctl", "delete", "fc45") == 1
+    assert len(pve.writes) == 1
+
+
+def test_image_drift_is_reported_without_replacing_the_old_generation(unused, capsys):
+    unused.cloud["templates"]["fc45"]["build"] = "1.6"
+    capsys.readouterr()
+    assert unused.run("image-ctl", "status") == 1
+    assert json.loads(capsys.readouterr().out)[0]["state"] == "conflict"
+    for verb in ("create", "delete"):
+        assert unused.run("image-ctl", verb, "fc45") == 1
+    assert not unused.writes

@@ -1,6 +1,7 @@
 """Host operations compose verified steps. Only a new allocation can auto-admit."""
 
 from .guests import Guest, check
+from .images import ImageRecipe
 from .lifecycle import Lifecycle
 from .services import invoke, probe_dns
 
@@ -106,7 +107,9 @@ class HostRecipe:
         if self.guest:
             self.guest.ensure(
                 self.run,
-                template_api=lambda: self.api("template"),
+                template=lambda: ImageRecipe(
+                    self.config, self.host.vm.template, self.api("template")
+                ),
                 enroll=auto,
                 before_clone=self.before_clone,
             )

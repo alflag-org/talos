@@ -23,10 +23,10 @@ def identifier(value):
 def command(value):
     if identifier(value) in {
         "host-ctl",
-        "image-prepare",
-        "provider-status",
+        "image-ctl",
+        "provider-ctl",
         "provision",
-        "registry-sync",
+        "registry-ctl",
     }:
         raise ConfigurationError("invalid or recursive Atlas adapter")
     return value
