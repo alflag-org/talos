@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from talos import cli, recipes, services
-from talos.errors import ConfigurationError, SynchronizationError
+from talos.errors import ConfigurationError, OperationError
 from talos.runner import Run
 from talos.services import HAProxy
 
@@ -41,12 +41,7 @@ def test_command_paths_match_their_recipes(monkeypatch, capsys):
         "-".join(path.relative_to(root).with_suffix("").parts): path
         for path in root.rglob("*.py")
     }
-    assert entries.keys() == {
-        "host-ctl",
-        "provider-status",
-        "image-prepare",
-        "registry-sync",
-    }
+    assert entries.keys() == {"host-ctl", "image-ctl"}
     for name, path in entries.items():
         monkeypatch.setattr(sys, "argv", [str(path), "--help"])
         with pytest.raises(SystemExit) as result:
@@ -163,15 +158,15 @@ def test_haproxy_checks_identity_and_waits_for_stable_health(monkeypatch):
     assert observed("UP").healthy
     assert not observed("MAINT", 1).drained
     assert observed("MAINT").drained
-    with pytest.raises(SynchronizationError):
+    with pytest.raises(OperationError):
         observed("UP", addr="192.0.2.45")
-    with pytest.raises(SynchronizationError):
+    with pytest.raises(OperationError):
         observed("UNKNOWN")
 
 
 def test_workflow_stops_on_error_and_rejects_duplicate_steps():
     events = []
-    run = Run(preview=False, emit=events.append)
+    run = Run(emit=events.append)
     with pytest.raises(RuntimeError):
         with run.step("application.install"):
             raise RuntimeError("private")
@@ -209,7 +204,7 @@ def test_dns_acceptance_uses_direct_response(monkeypatch, result):
     if result == "valid":
         services.probe_dns("192.0.2.24", "example.test.", recursive=True)
     else:
-        with pytest.raises(SynchronizationError):
+        with pytest.raises(OperationError):
             services.probe_dns("192.0.2.24", "example.test.", recursive=True)
 
 
