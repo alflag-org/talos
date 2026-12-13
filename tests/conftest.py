@@ -130,7 +130,7 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "client", client)
 
     def run(*arguments):
-        return cli.main(["--config", str(path), *arguments])
+        return cli.main("registry-sync", ["--config", str(path), *arguments])
 
     state.run = run
     state.snapshot = lambda: copy.deepcopy(state.records)

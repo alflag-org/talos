@@ -297,7 +297,7 @@ def test_invalid_configuration_is_not_reflected(environment, config, capsys):
 
 def test_help_needs_no_configuration_secrets_or_network(environment):
     with pytest.raises(SystemExit) as result:
-        cli.main(["--help"])
+        cli.main("registry-sync", ["--help"])
     assert result.value.code == 0
     assert not environment.requests
 

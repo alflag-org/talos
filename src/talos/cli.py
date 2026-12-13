@@ -87,43 +87,36 @@ def sync_registry(config, values, emit, write, names):
             apply(changes, registry, emit)
 
 
-def arguments(argv, command):
+def arguments(command, recipe, argv):
     parser = argparse.ArgumentParser(prog=command, allow_abbrev=False)
     parser.add_argument("--config", type=Path, default=Path("/etc/talos/config.yml"))
-    if command == "registry-sync":
-        parser.add_argument("--provider")
-        parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--provider", help="select a configured provider")
+    if command == "provider-status":
+        parser.set_defaults(apply=False)
     else:
-        modes = parser.add_subparsers(dest="mode", required=True)
-        modes.add_parser("list")
-        for mode in ("plan", "run"):
-            operations = modes.add_parser(mode).add_subparsers(
-                dest="recipe", required=True
+        parser.add_argument(
+            "--apply", action="store_true", help="apply changes (default: preview)"
+        )
+    if recipe and recipe.target != "cluster":
+        parser.add_argument(
+            "name", metavar="TEMPLATE" if recipe.target == "template" else "HOST"
+        )
+        if recipe.target == "service":
+            parser.add_argument("service", metavar="SERVICE")
+        if recipe.target == "destructive":
+            parser.add_argument(
+                "--confirm",
+                metavar="CLUSTER/NODE/VMID/UUID",
+                help="exact target ID from the preview, required with --apply",
             )
-            for key, recipe in RECIPES.items():
-                op = operations.add_parser(key, allow_abbrev=False)
-                op.add_argument("--provider")
-                if recipe.target != "cluster":
-                    op.add_argument("name")
-                if recipe.target == "service":
-                    op.add_argument("--service", required=True)
-                if recipe.target == "destructive":
-                    op.add_argument(
-                        "--confirm",
-                        required=mode == "run",
-                        metavar="CLUSTER/NODE/VMID/UUID",
-                    )
     return parser.parse_args(argv)
 
 
-def main(argv=None, *, command="registry-sync"):
-    args = arguments(argv, command)
+def main(command, argv=None):
     registry = command == "registry-sync"
-    if not registry and args.mode == "list":
-        for name in sorted(RECIPES):
-            print(name)
-        return 0
-    write = args.apply if registry else args.mode == "run"
+    recipe = None if registry else RECIPES[command]
+    args = arguments(command, recipe, argv)
+    write = args.apply
     values = {}
 
     def emit(message, file=None):
@@ -144,7 +137,6 @@ def main(argv=None, *, command="registry-sync"):
                 values = credentials(names)
                 sync_registry(config, values, emit, write, names)
                 return 0
-            recipe = RECIPES[args.recipe]
             target, host, services = resolve(config, recipe, args)
             api = None
             if config.kind == "proxmox":
@@ -161,7 +153,7 @@ def main(argv=None, *, command="registry-sync"):
             run = Run(preview=not write, emit=emit)
             inputs = Target.bind(config, api, target, host, services, args)
             emit(
-                f"{args.mode} {args.recipe} provider={config.provider} target={host.external_id if host else config.scope}"
+                f"{command} provider={config.provider} target={host.external_id if host else config.scope}"
             )
             recipe.execute(run, inputs)
         return 0

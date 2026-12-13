@@ -2,34 +2,43 @@
 
 Atlas runs Talos recipes and registry synchronization. [Provisioning](https://github.com/alflag-org/provisioning) owns the host configuration, including packages, application deployments and monitoring agents.
 
-## Recipes
+## Commands
+
+Run the Atlas shims directly on the controller. Use `--help` on any command.
+Commands preview by default. Add `--apply` to make changes.
 
 ```sh
-atlas run recipe list
-atlas run recipe plan providers/status
-atlas run recipe plan images/prepare fc45
-atlas run recipe run images/prepare fc45
-atlas run recipe plan hosts/build worker01
-atlas run recipe run hosts/build worker01
-atlas run recipe plan service-out worker01 --service web
-atlas run recipe run service-out worker01 --service web
+provider-status
+image-prepare fc45
+image-prepare fc45 --apply
+host-build worker01
+host-build worker01 --apply
+service-out worker01 web
+service-out worker01 web --apply
 ```
 
-Select `--provider NAME` after the recipe ID when several provider instances are configured. For a different configuration, put `--config PATH` before `list`, `plan` or `run`. Names select approved allocations. Keep the reviewed template and IP reservations in Provisioning.
+Use `--provider NAME` when several providers are configured and `--config PATH`
+to select another configuration file. Names refer to approved allocations in Provisioning.
 
-| Recipe | Effect |
+| Command | Effect |
 | --- | --- |
-| `providers/status` | Read the selected Proxmox cluster and visible resources. |
-| `images/prepare` | Import a checksum-pinned Fedora Cloud image and convert it into an offline template. |
-| `hosts/create` | Clone, size and configure a new VM. Boot it once. |
-| `hosts/build` | Create the VM if required and delegate host configuration. A managed physical machine starts at configuration. |
-| `hosts/configure` | Delegate the selected host to Provisioning without creating or starting a machine. |
-| `service-in`, `service-out` | Change one `--service` binding and verify the result. The host stays up. |
-| `hosts/start`, `hosts/stop` | Change VM power only. Shutdown requires every declared service to be detached and drained. |
-| `hosts/delete` | Verify a stopped VM, detached services, a backup and explicit identity confirmation before removal. |
-| `hosts/retire` | Withdraw services, shut down, preserve a backup, delete, unregister and release the reservation. |
+| `provider-status` | Read the selected Proxmox cluster and visible resources. Always read-only. |
+| `image-prepare TEMPLATE` | Import a checksum-pinned Fedora Cloud image and convert it into an offline template. |
+| `host-create HOST` | Clone, size and configure a new VM. Boot it once. |
+| `host-build HOST` | Create the VM if required and delegate host configuration. A managed physical machine starts at configuration. |
+| `host-configure HOST` | Delegate to Provisioning without creating or starting a machine. |
+| `service-in HOST SERVICE` | Verify readiness and admit one member. |
+| `service-out HOST SERVICE` | Withdraw one member and wait for it to drain. The host stays up. |
+| `host-start HOST` | Start the VM without admitting traffic. |
+| `host-stop HOST` | Shut down the VM after verifying all services are detached and drained. |
+| `host-delete HOST` | Verify a stopped VM, detached services and a backup before removal. |
+| `host-retire HOST` | Withdraw services, shut down, preserve a backup, delete, unregister and release the reservation. |
+| `registry-sync` | Compare Proxmox assets with Global Registry and optionally create or update records. |
 
-`plan` reads live state and stops at the first required write or pending wait. `run` reevaluates the same recipe from the first step. Each step reports its ID and outcome. A delegated command can be applied without changing any managed fields. No recipe automatically admits a new host, restores traffic after a failure or treats an unknown outcome as success.
+A recipe preview reads live state and stops at the first required write or pending wait.
+`--apply` reevaluates the recipe from the first step. For `host-delete` and `host-retire`,
+also pass `--confirm CLUSTER/NODE/VMID/UUID` using the exact `TARGET` from the preview.
+Each step reports its ID and outcome. Only `service-in` admits traffic.
 
 See [Writing recipes](docs/recipes.md) for the Python contract, provider examples, service adapters and retirement requirements.
 
@@ -60,7 +69,7 @@ Keep the cluster identity stable. Use `tls_server_name` only when the connection
 | Start and shutdown | `proxmox.power_token_id`, `proxmox.power_token_secret` |
 | Delete and retire | `proxmox.delete_token_id`, `proxmox.delete_token_secret` |
 
-Require cluster-wide audit visibility for each token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different configuration file. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `hosts/start`. Retained imports and conflicting guests require inspection.
+Require cluster-wide audit visibility for each token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different configuration file. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-start HOST --apply`. Retained imports and conflicting guests require inspection.
 
 ## Registry synchronization
 
@@ -69,15 +78,14 @@ Registry. It matches external identities, so guest renames and moves update the
 same asset. LXC guests use Registry's Virtual Machine resource.
 
 ```sh
-atlas run registry-sync
-registry-sync --config /etc/talos/config.yml
+registry-sync
 registry-sync --apply
 ```
 
 The default only reads APIs and displays CREATE, UPDATE, UNCHANGED, and MISSING.
 `--apply` creates and updates managed fields, preserving operator descriptions and
 other unmanaged data. MISSING records are retained. There is no deletion option.
-Each execution fetches current state; a displayed plan is not a saved apply artifact.
+Each execution fetches current state.
 
 For registry sync, select an existing `registry.location` slug. The command never creates a Location. Use the Cloudflare Access service token `global_registry.access_client_id` and `global_registry.access_client_secret` through Atlas. Missing configuration or credentials stop the operation before writes.
 

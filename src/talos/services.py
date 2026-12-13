@@ -21,7 +21,9 @@ def identifier(value):
 
 
 def command(value):
-    if identifier(value) in {"recipe", "provision", "registry-sync"}:
+    from .recipes import RECIPES
+
+    if identifier(value) in RECIPES or value in {"provision", "registry-sync"}:
         raise ConfigurationError("invalid service command")
     return value
 

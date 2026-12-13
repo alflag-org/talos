@@ -36,7 +36,7 @@ def running(p):
         return p.host.external_id.rsplit("/", 1)[1]
     config, state = p.guest.observe()
     if state != "running":
-        raise SynchronizationError("guest is stopped, run hosts/start explicitly")
+        raise SynchronizationError("guest is stopped, run host-start with --apply")
     return p.guest.incarnation(config).rsplit("/", 1)[1]
 
 
@@ -211,15 +211,15 @@ def delete(r, p):
 
 
 RECIPES = {
-    "providers/status": Recipe(cluster, "cluster"),
-    "images/prepare": Recipe(create, "template", "template"),
-    "hosts/create": Recipe(create, token="vm"),
-    "hosts/build": Recipe(build, token="vm", managed=True),
-    "hosts/configure": Recipe(configure, managed=True),
-    "hosts/start": Recipe(start, token="power"),
-    "hosts/stop": Recipe(stop, token="power", requires_services=True),
-    "hosts/delete": Recipe(delete, "destructive", "delete", requires_services=True),
-    "hosts/retire": Recipe(retire, "destructive", "delete", requires_services=True),
+    "provider-status": Recipe(cluster, "cluster"),
+    "image-prepare": Recipe(create, "template", "template"),
+    "host-create": Recipe(create, token="vm"),
+    "host-build": Recipe(build, token="vm", managed=True),
+    "host-configure": Recipe(configure, managed=True),
+    "host-start": Recipe(start, token="power"),
+    "host-stop": Recipe(stop, token="power", requires_services=True),
+    "host-delete": Recipe(delete, "destructive", "delete", requires_services=True),
+    "host-retire": Recipe(retire, "destructive", "delete", requires_services=True),
     "service-in": Recipe(service_in, "service", managed=True),
     "service-out": Recipe(service_out, "service", managed=True),
 }

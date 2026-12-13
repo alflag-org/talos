@@ -174,9 +174,7 @@ def pve(environment):
 
     def run(command, *args):
         environment.path.write_text(yaml.safe_dump(environment.config))
-        return cli.main(
-            ["--config", str(environment.path), command, *args], command="recipe"
-        )
+        return cli.main(command, ["--config", str(environment.path), *args])
 
     environment.provider.get_many = resolve
     environment.failure = cluster.handler
@@ -185,22 +183,22 @@ def pve(environment):
 
 
 def test_audit_and_status_need_no_registry_or_write_credentials(pve, capsys):
-    assert pve.run("plan", "providers/status") == 0
+    assert pve.run("provider-status") == 0
     assert "hidden" not in capsys.readouterr().out
-    assert pve.run("plan", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45") == 0
     assert not pve.writes
     assert pve.secrets == [list(cli.SECRET_NAMES[:2])] * 2
 
 
 def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     download = pve.writes[0][2]
     assert download["verify-certificates"] == "1"
     assert download["checksum"] == "a" * 64
     assert download["url"].endswith("/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2")
-    assert pve.run("plan", "hosts/create", "worker") == 0
+    assert pve.run("host-create", "worker") == 0
     assert len(pve.writes) == 3
-    assert pve.run("run", "hosts/create", "worker") == 0
+    assert pve.run("host-create", "worker", "--apply") == 0
     assert [path.split("/")[-1] for _, path, _ in pve.writes] == [
         "download-url",
         "qemu",
@@ -215,8 +213,8 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert pve.writes[-2][2]["sshkeys"].startswith("ssh-ed25519%20")
     assert pve.writes[-2][2]["ciuser"] == "ops"
     pve.running = False
-    assert pve.run("run", "hosts/create", "worker") == 0
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("host-create", "worker", "--apply") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     assert len(pve.writes) == 7
     assert not pve.running
     out = capsys.readouterr().out
@@ -240,13 +238,13 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
 )
 def test_invalid_input_stops_before_secrets_and_io(pve, field, value):
     pve.cloud["vms"]["worker"][field] = value
-    assert pve.run("run", "hosts/create", "worker") == 2
+    assert pve.run("host-create", "worker", "--apply") == 2
     assert not pve.secrets and not pve.requests
 
 
 def test_duplicate_allocation_address(pve):
     pve.cloud["vms"]["worker2"] = {**pve.cloud["vms"]["worker"], "vmid": 111}
-    assert pve.run("run", "hosts/create", "worker") == 2
+    assert pve.run("host-create", "worker", "--apply") == 2
     assert not pve.requests
 
 
@@ -271,7 +269,7 @@ def test_conflict_blocks_template_creation(pve, cause):
                 "name": "fc45" if cause == "name" else "old",
             }
         )
-    assert pve.run("run", "images/prepare", "fc45") == 1
+    assert pve.run("image-prepare", "fc45", "--apply") == 1
     assert not pve.writes
 
 
@@ -279,7 +277,7 @@ def test_conflict_blocks_template_creation(pve, cause):
     "cause", ["pending", "drift", "ip", "shrink", "network", "injected"]
 )
 def test_clone_refuses_unsafe_source_or_target(pve, cause):
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     if cause == "pending":
         pve.pending = [{"key": "name", "pending": "new"}]
     elif cause == "drift":
@@ -293,12 +291,12 @@ def test_clone_refuses_unsafe_source_or_target(pve, cause):
         pve.cloud["vms"]["worker"]["bridge"] = "absent"
     else:
         pve.configs[9000]["cicustom"] = "local:snippets/override"
-    assert pve.run("run", "hosts/create", "worker") == 1
+    assert pve.run("host-create", "worker", "--apply") == 1
     assert len(pve.writes) == 3
 
 
 def test_address_reserved_while_cloning_leaves_an_offline_guest(pve, monkeypatch):
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     write = pve.write
 
     def reserve(path, data):
@@ -310,7 +308,7 @@ def test_address_reserved_while_cloning_leaves_an_offline_guest(pve, monkeypatch
         return write(path, data)
 
     monkeypatch.setattr(pve, "write", reserve)
-    assert pve.run("run", "hosts/create", "worker") == 1
+    assert pve.run("host-create", "worker", "--apply") == 1
     assert pve.writes[-1][1].endswith("/resize")
     assert "net0" not in pve.configs[110]
     assert not pve.running
@@ -326,18 +324,18 @@ def test_pending_rename_blocks_template_creation(pve, monkeypatch):
         return read(path, params)
 
     monkeypatch.setattr(pve, "read", pending)
-    assert pve.run("run", "images/prepare", "fc45") == 1
+    assert pve.run("image-prepare", "fc45", "--apply") == 1
     assert not pve.writes
 
 
 def test_write_credentials_never_fall_back_to_audit(pve, environment):
     environment.provider.get_many = lambda names: {names[0]: "id"}
-    assert pve.run("run", "images/prepare", "fc45") == 2
+    assert pve.run("image-prepare", "fc45", "--apply") == 2
     assert not pve.requests
 
 
 def test_ambiguous_start_cannot_restart_a_previously_created_guest(pve, monkeypatch):
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     write = pve.write
 
     def timeout(path, data):
@@ -346,16 +344,16 @@ def test_ambiguous_start_cannot_restart_a_previously_created_guest(pve, monkeypa
         return write(path, data)
 
     monkeypatch.setattr(pve, "write", timeout)
-    assert pve.run("run", "hosts/create", "worker") == 1
-    assert pve.run("run", "hosts/create", "worker") == 0
+    assert pve.run("host-create", "worker", "--apply") == 1
+    assert pve.run("host-create", "worker", "--apply") == 0
     assert len(pve.writes) == 7
     assert not pve.running
 
 
 def test_failed_download_never_retries_or_deletes(pve, capsys):
     pve.exitstatus = "error: token-secret"
-    assert pve.run("run", "images/prepare", "fc45") == 1
-    assert pve.run("run", "images/prepare", "fc45") == 1
+    assert pve.run("image-prepare", "fc45", "--apply") == 1
+    assert pve.run("image-prepare", "fc45", "--apply") == 1
     assert len(pve.writes) == 1
     assert "token-secret" not in capsys.readouterr().err
 
@@ -368,23 +366,34 @@ def test_unknown_task_outcome_has_a_deadline(monkeypatch):
         guests.task(api, "node1", "/start")
 
 
-def test_preview_rejects_apply_flags(pve):
-    with pytest.raises(SystemExit):
-        pve.run("plan", "hosts/create", "worker", "--app")
-    assert not pve.requests
+@pytest.mark.parametrize(
+    "args", [("host-create", "worker", "--app"), ("provider-status", "--apply")]
+)
+def test_rejects_invalid_apply_arguments(pve, args):
+    with pytest.raises(SystemExit) as exc:
+        pve.run(*args)
+    assert exc.value.code == 2
+    assert not pve.requests and not pve.secrets
+
+
+@pytest.mark.parametrize("operation", ["host-delete", "host-retire"])
+def test_apply_requires_explicit_confirmation_before_provider_access(pve, operation):
+    pve.cloud["vms"]["worker"]["operations"] = {"services": {}, "retirement": "backup"}
+    assert pve.run(operation, "worker", "--apply") == 2
+    assert not pve.requests and not pve.secrets
 
 
 @pytest.fixture
 def allocated(pve):
-    assert pve.run("run", "images/prepare", "fc45") == 0
-    assert pve.run("run", "hosts/create", "worker") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
+    assert pve.run("host-create", "worker", "--apply") == 0
     pve.policy = pve.cloud["vms"]["worker"]["operations"] = {"services": {}}
     pve.writes.clear()
     return pve
 
 
 def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
-    assert pve.run("run", "images/prepare", "fc45") == 0
+    assert pve.run("image-prepare", "fc45", "--apply") == 0
     write = pve.write
 
     def lost(path, data):
@@ -394,8 +403,8 @@ def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
         return result
 
     monkeypatch.setattr(pve, "write", lost)
-    assert pve.run("run", "hosts/create", "worker") == 1
-    assert pve.run("run", "hosts/create", "worker") == 0
+    assert pve.run("host-create", "worker", "--apply") == 1
+    assert pve.run("host-create", "worker", "--apply") == 0
     assert [p.split("/")[-1] for _, p, _ in pve.writes[3:]] == [
         "clone",
         "resize",
@@ -407,12 +416,12 @@ def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
 def test_shutdown_requires_explicit_membership_and_rechecks_power(allocated):
     pve = allocated
     del pve.policy["services"]
-    assert pve.run("run", "hosts/stop", "worker") == 2
+    assert pve.run("host-stop", "worker", "--apply") == 2
     pve.policy["services"] = {}
-    assert pve.run("plan", "hosts/stop", "worker") == 0
+    assert pve.run("host-stop", "worker") == 0
     assert not pve.writes
-    for name in ("hosts/stop", "hosts/stop", "hosts/start", "hosts/start"):
-        assert pve.run("run", name, "worker") == 0
+    for name in ("host-stop", "host-stop", "host-start", "host-start"):
+        assert pve.run(name, "worker", "--apply") == 0
     assert [path.split("/")[-1] for _, path, _ in pve.writes] == ["shutdown", "start"]
 
 
@@ -440,12 +449,12 @@ def test_build_delegates_verified_host_and_aborts_before_monitoring(
             raise SynchronizationError("failed")
 
     monkeypatch.setattr(recipes, "invoke", invoke)
-    assert pve.run("plan", "hosts/build", "worker") == 0
+    assert pve.run("host-build", "worker") == 0
     assert not calls
-    assert pve.run("run", "hosts/build", "worker") == 1
+    assert pve.run("host-build", "worker", "--apply") == 1
     assert calls == ["foundation", "dns-recursive"]
     pve.running = False
-    assert pve.run("run", "hosts/build", "worker") == 1
+    assert pve.run("host-build", "worker", "--apply") == 1
     assert len(calls) == 2 and not pve.writes
 
 
@@ -464,7 +473,7 @@ def test_all_services_must_be_drained(allocated, monkeypatch):
                 busy if self.args[0] == "green" else State(False, True, False)
             ),
         )
-        assert pve.run("run", "hosts/stop", "worker") == 1
+        assert pve.run("host-stop", "worker", "--apply") == 1
         assert pve.running and not pve.writes
 
 
@@ -500,7 +509,7 @@ def test_delete_fails_closed(allocated, reason, monkeypatch):
             conf["description"] = "other"
 
     monkeypatch.setattr(recipes, "invoke", verify)
-    assert pve.run("run", "hosts/delete", "worker", "--confirm", CONFIRM) == 1
+    assert pve.run("host-delete", "worker", "--confirm", CONFIRM, "--apply") == 1
     assert not pve.writes
 
 
@@ -518,10 +527,10 @@ def test_retirement_recovers_after_cleanup_failure(allocated, monkeypatch):
             raise SynchronizationError("interrupted")
 
     monkeypatch.setattr(recipes, "invoke", invoke)
-    assert pve.run("plan", "hosts/retire", "worker") == 0
+    assert pve.run("host-retire", "worker") == 0
     assert calls == ["authorize"] and not pve.writes
     calls.clear()
-    assert pve.run("run", "hosts/retire", "worker", "--confirm", CONFIRM) == 1
+    assert pve.run("host-retire", "worker", "--confirm", CONFIRM, "--apply") == 1
     assert calls == [
         "authorize",
         "preserve",
@@ -529,10 +538,10 @@ def test_retirement_recovers_after_cleanup_failure(allocated, monkeypatch):
         "verify-retirement",
         "unregister",
     ]
-    assert pve.run("run", "hosts/retire", "worker", "--confirm", CONFIRM) == 0
+    assert pve.run("host-retire", "worker", "--confirm", CONFIRM, "--apply") == 0
     assert calls[5:] == ["verify-retirement", "unregister", "release"]
     assert [method for method, _, _ in pve.writes] == ["POST", "DELETE"]
-    assert pve.run("run", "hosts/delete", "worker", "--confirm", CONFIRM) == 0
+    assert pve.run("host-delete", "worker", "--confirm", CONFIRM, "--apply") == 0
     assert len(pve.writes) == 2
 
 
@@ -547,5 +556,5 @@ def test_retirement_policy_failure_precedes_shutdown(allocated, monkeypatch):
         raise SynchronizationError("policy refused")
 
     monkeypatch.setattr(recipes, "invoke", denied)
-    assert pve.run("run", "hosts/retire", "worker", "--confirm", CONFIRM) == 1
+    assert pve.run("host-retire", "worker", "--confirm", CONFIRM, "--apply") == 1
     assert not pve.writes and pve.running

@@ -1,5 +1,8 @@
 import json
+import runpy
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -25,25 +28,41 @@ def managed(environment):
         "providers": {"rack": {"type": "managed", "machines": {"machine": host}}}
     }
 
-    def run(*args):
+    def run(command, *args):
         environment.path.write_text(yaml.safe_dump(environment.config))
-        return cli.main(["--config", str(environment.path), *args], command="recipe")
+        return cli.main(command, ["--config", str(environment.path), *args])
 
     return run
 
 
-def test_list_without_config_or_credentials(capsys):
-    assert cli.main(["--config", "missing", "list"], command="recipe") == 0
-    assert "hosts/build" in capsys.readouterr().out
+def test_command_paths_match_their_recipes(monkeypatch, capsys):
+    root = Path(__file__).parents[1] / "commands"
+    entries = {
+        "-".join(path.relative_to(root).with_suffix("").parts): path
+        for path in root.rglob("*.py")
+    }
+    assert entries.keys() == {*cli.RECIPES, "registry-sync"}
+    for name, path in entries.items():
+        monkeypatch.setattr(sys, "argv", [str(path), "--help"])
+        with pytest.raises(SystemExit) as result:
+            runpy.run_path(str(path), run_name="__main__")
+        assert result.value.code == 0
+        assert f"usage: {name} " in capsys.readouterr().out
+
+
+def test_service_cannot_invoke_a_talos_command(managed, environment):
+    machine = environment.config["providers"]["rack"]["machines"]["machine"]
+    machine["operations"]["services"]["web"]["command"] = "host-stop"
+    assert managed("service-out", "machine", "web", "--apply") == 2
 
 
 def test_physical_scope_rejects_vm_operations_and_ambiguous_choice(
     managed, environment
 ):
-    assert managed("run", "hosts/create", "machine") == 2
+    assert managed("host-create", "machine", "--apply") == 2
     environment.config["providers"]["other"] = environment.config["providers"]["rack"]
-    assert managed("plan", "hosts/build", "machine") == 2
-    assert managed("plan", "hosts/build", "machine", "--provider", "rack") == 0
+    assert managed("host-build", "machine") == 2
+    assert managed("host-build", "machine", "--provider", "rack") == 0
     assert not environment.requests
 
 
@@ -68,8 +87,8 @@ def test_service_replay_is_read_only_after_transition(managed, monkeypatch):
 
     monkeypatch.setattr(services.subprocess, "run", invoke)
     for recipe in ("service-in", "service-out"):
-        for mode in ("plan", "run", "run"):
-            assert managed(mode, recipe, "machine", "--service", "web") == 0
+        for flags in ((), ("--apply",), ("--apply",)):
+            assert managed(recipe, "machine", "web", *flags) == 0
     assert writes == ["admit", "withdraw"]
 
 
@@ -99,7 +118,7 @@ def test_service_refusal_prevents_admission(managed, invalid, monkeypatch):
         return json.dumps(data) if invalid else "invalid JSON"
 
     monkeypatch.setattr(services, "invoke", invoke)
-    assert managed("run", "service-in", "machine", "--service", "web") == 1
+    assert managed("service-in", "machine", "web", "--apply") == 1
     assert calls == ["status"]
 
 
@@ -108,7 +127,7 @@ def test_driver_failure_is_redacted(managed, monkeypatch, capsys):
         raise subprocess.CalledProcessError(1, "secret", stderr=b"token")
 
     monkeypatch.setattr(services.subprocess, "run", fail)
-    assert managed("run", "service-out", "machine", "--service", "web") == 1
+    assert managed("service-out", "machine", "web", "--apply") == 1
     output = capsys.readouterr()
     assert "secret" not in output.err and "token" not in output.err
     assert "FAILED traffic.web.withdraw" in output.out

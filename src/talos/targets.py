@@ -107,14 +107,14 @@ def resolve(config, recipe, args):
         validate_zone(ops.get("dns_zone"))
     services = bindings(config.atlas, host)
     if recipe.target == "service" and args.service not in services:
-        raise ConfigurationError("select an explicitly bound --service")
+        raise ConfigurationError("select an explicitly bound service")
     if recipe.requires_services and "services" not in ops:
         raise ConfigurationError(
             "declare all service bindings before shutdown or deletion"
         )
     if recipe.target == "destructive":
         command(ops.get("retirement"))
-        if args.mode == "run" or args.confirm:
+        if args.apply or args.confirm is not None:
             try:
                 scope, uid = args.confirm.rsplit("/", 1)
                 if (
@@ -125,6 +125,6 @@ def resolve(config, recipe, args):
                     raise ValueError
             except (ValueError, AttributeError):
                 raise ConfigurationError(
-                    "supply --confirm with the exact ID from plan"
+                    "supply --confirm with the exact ID from the preview"
                 ) from None
     return vm, host, services
