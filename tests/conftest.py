@@ -9,7 +9,7 @@ import httpx
 import pytest
 import yaml
 
-from talos import cli
+from talos import cli, targets
 
 
 @pytest.fixture
@@ -27,16 +27,21 @@ def environment(tmp_path, monkeypatch):
         failure=None,
     )
     config = {
-        "proxmox": {
-            "url": "https://pve.example.internal:8006",
-            "cluster": "demo",
-            "tls_server_name": "pve.example.org",
+        "providers": {
+            "proxmox": {
+                "type": "proxmox",
+                "url": "https://pve.example.internal:8006",
+                "cluster": "demo",
+                "tls_server_name": "pve.example.org",
+            }
         },
         "registry": {"url": "https://registry.example.org", "location": "lab"},
     }
     path = tmp_path / "config.yml"
     path.write_text(yaml.safe_dump(config))
     state.path, state.config = path, config
+    monkeypatch.setattr(cli, "CONFIG_PATH", path)
+    monkeypatch.setattr(targets, "require_commands", lambda atlas, names: None)
 
     def get_many(names):
         assert names == list(cli.SECRET_NAMES)
@@ -127,7 +132,7 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "client", client)
 
     def run(*arguments):
-        return cli.main(["--config", str(path), *arguments])
+        return cli.main("registry-sync", ["--config", str(path), *arguments])
 
     state.run = run
     state.snapshot = lambda: copy.deepcopy(state.records)

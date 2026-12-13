@@ -284,7 +284,7 @@ def test_unknown_location_does_not_create_it(environment):
     "config",
     [
         "registry: {}\nregistry: {}",
-        "proxmox: {url: 'https://user:secret@example.org'}\nregistry: {}",
+        "providers: {lab: {type: proxmox, cluster: demo, url: 'https://user:secret@example.org'}}\nregistry: {}",
         "- wrong",
     ],
 )
@@ -297,7 +297,7 @@ def test_invalid_configuration_is_not_reflected(environment, config, capsys):
 
 def test_help_needs_no_configuration_secrets_or_network(environment):
     with pytest.raises(SystemExit) as result:
-        cli.main(["--help"])
+        cli.main("registry-sync", ["--help"])
     assert result.value.code == 0
     assert not environment.requests
 
