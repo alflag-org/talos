@@ -1,4 +1,4 @@
-"""Load non-secret endpoint and synchronization settings."""
+"""Load provider settings and resolve host allocations."""
 
 import re
 from dataclasses import dataclass
@@ -69,8 +69,6 @@ def _url(value):
 @dataclass(frozen=True)
 class Settings:
     providers: dict[str, Provider]
-    registry_url: str | None
-    locations: dict[str, str]
 
     def host_provider(self, name):
         matches = [
@@ -81,14 +79,6 @@ class Settings:
         if len(matches) != 1:
             raise ConfigurationError("host must have exactly one allocation")
         return matches[0]
-
-    def select(self, name):
-        if name is None:
-            return list(self.providers.values())
-        matches = [p for p in self.providers.values() if name in (p.alias, p.scope)]
-        if len(matches) != 1:
-            raise ConfigurationError("unknown or ambiguous provider")
-        return matches
 
 
 def _provider(provider, source, atlas):
@@ -122,7 +112,7 @@ def _provider(provider, source, atlas):
 def load_config(path: Path) -> Settings:
     try:
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
-        if not isinstance(raw, dict) or set(raw) - {"providers", "registry", "atlas"}:
+        if not isinstance(raw, dict) or set(raw) - {"providers", "atlas"}:
             raise ConfigurationError("invalid configuration keys")
         atlas = _text(raw.get("atlas", "/home/ops/.local/bin/atlas"))
         if not Path(atlas).is_absolute():
@@ -135,22 +125,7 @@ def load_config(path: Path) -> Settings:
         }
         if len({p.scope for p in providers.values()}) != len(providers):
             raise ConfigurationError("duplicate provider scope")
-        registry = raw.get("registry", {})
-        if not isinstance(registry, dict) or set(registry) - {"url", "locations"}:
-            raise ConfigurationError("invalid registry configuration keys")
-        locations = registry.get("locations", {})
-        if not isinstance(locations, dict) or any(
-            name not in providers
-            or providers[name].kind != "proxmox"
-            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)
-            for name, slug in locations.items()
-        ):
-            raise ConfigurationError(
-                "registry.locations requires provider names and existing Location slugs"
-            )
-        return Settings(
-            providers, _url(registry["url"]) if "url" in registry else None, locations
-        )
+        return Settings(providers)
     except ConfigurationError:
         raise
     except Exception:

@@ -4,7 +4,7 @@ import re
 import time
 from contextlib import contextmanager
 
-from .errors import ConfigurationError, SynchronizationError
+from .errors import ConfigurationError, OperationError
 
 
 class Run:
@@ -49,5 +49,5 @@ class Run:
         while not predicate():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise SynchronizationError("readiness deadline expired")
+                raise OperationError("readiness deadline expired")
             time.sleep(min(2, remaining))

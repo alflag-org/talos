@@ -6,42 +6,20 @@ from urllib.parse import quote, unquote
 from uuid import UUID
 
 from .cloud import VM, Template, identity
-from .errors import SynchronizationError
-from .proxmox import disk_mb, normalize_guest, positive, properties, text
+from .errors import OperationError
+from .proxmox import (
+    boot_disk_mib,
+    cpu_count,
+    memory_mib,
+    node_name,
+    positive,
+    properties,
+)
 
 
 def check(condition, message):
     if not condition:
-        raise SynchronizationError(message)
-
-
-def cluster_quorum(api, scope):
-    cluster = [c for c in api.get("/cluster/status") if c["type"] == "cluster"]
-    check(len(cluster) == 1 and cluster[0]["name"] == scope, "unexpected PVE cluster")
-    return cluster[0].get("quorate") == 1
-
-
-def status(api, scope):
-    fields = {
-        "type",
-        "node",
-        "name",
-        "vmid",
-        "status",
-        "template",
-        "storage",
-        "disk",
-        "maxdisk",
-        "mem",
-        "maxmem",
-    }
-    return {
-        "cluster": scope,
-        "quorate": cluster_quorum(api, scope),
-        "resources": [
-            {k: v for k, v in row.items() if k in fields} for row in api.resources()
-        ],
-    }
+        raise OperationError(message)
 
 
 def task(api, node, path, method="POST", **data):
@@ -63,7 +41,7 @@ def task(api, node, path, method="POST", **data):
             return
         check(state["status"] == "running", "unexpected Proxmox task status")
         time.sleep(2)
-    raise SynchronizationError("task timed out, verify completion before retrying")
+    raise OperationError("task timed out, verify completion before retrying")
 
 
 def match(guests, target, node):
@@ -93,7 +71,7 @@ def check_conflicts(api, guests, target, volumes=()):
         kind, vmid = row["type"], positive(row["vmid"])
         if vmid == target.vmid:
             continue
-        node = quote(text(row["node"]), safe="")
+        node = quote(node_name(row["node"]), safe="")
         for current in (1, 0):
             conf = api.get(f"/nodes/{node}/{kind}/{vmid}/config", current=current)
             for key, value in conf.items():
@@ -122,7 +100,7 @@ def machine_id(config):
     try:
         uid = UUID(properties(config.get("smbios1")).get("uuid"))
     except (TypeError, ValueError, AttributeError):
-        raise SynchronizationError("guest has no verifiable UUID") from None
+        raise OperationError("guest has no verifiable UUID") from None
     check(uid.int, "guest has no verifiable UUID")
     return str(uid)
 
@@ -156,6 +134,7 @@ def verify(api, target, image, *, creating=False):
             expected += "-initializing"
         elif description != expected:
             expected = enrolling(target, config)
+    size = boot_disk_mib(config)
     check(
         config.get("name") == target.name
         and description == expected
@@ -168,10 +147,8 @@ def verify(api, target, image, *, creating=False):
         and config.get("boot") == "order=scsi0"
         and str(config.get("agent")) in {"1", "enabled=1"}
         and volume(config, "scsi0").startswith(image.storage + ":")
-        and properties(config["scsi0"]).get("media", "disk") == "disk"
         and volume(config, "ide2").startswith(image.storage + ":")
         and "cloudinit" in volume(config, "ide2")
-        and disk_mb("qemu", config)
         and not any(
             k in config for k in ("args", "cicustom", "cipassword", "hookscript")
         )
@@ -189,14 +166,11 @@ def verify(api, target, image, *, creating=False):
             "expected a clean offline image",
         )
     else:
-        guest = normalize_guest(
-            {"type": "qemu", "vmid": target.vmid, "node": image.node}, config
-        )
         nic = properties(config.get("net0"))
         check(
-            guest.vcpu == target.cores
-            and guest.memory_mb == target.memory_mib
-            and guest.disk_mb == target.disk_gib * 1024
+            cpu_count(config) == target.cores
+            and memory_mib(config) == target.memory_mib
+            and size == target.disk_gib * 1024
             and "virtio" in nic
             and nic.get("bridge") == target.bridge
             and not set(nic).intersection({"tag", "trunks", "link_down"})
@@ -249,7 +223,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
             )
         config = verify(api, vm, image, creating=True)
     with run.step("infra.disk"):
-        if disk_mb("qemu", config) < vm.disk_gib * 1024:
+        if boot_disk_mib(config) < vm.disk_gib * 1024:
             run.write(
                 f"resize boot disk to {vm.disk_gib} GiB",
                 task,
@@ -263,7 +237,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
             )
             config = verify(api, vm, image, creating=True)
         check(
-            disk_mb("qemu", config) == vm.disk_gib * 1024, "unexpected cloned disk size"
+            boot_disk_mib(config) == vm.disk_gib * 1024, "unexpected cloned disk size"
         )
     data = {
         "digest": config["digest"],
@@ -280,11 +254,8 @@ def clone(run, api, scope, vm, root, resume, enroll):
     }
     with run.step("infra.cloud-init"):
         # A full clone can take minutes. Check new reservations before attaching its NIC.
-        current = status(api, scope)
-        check(current["quorate"], "cluster lost quorum during clone")
-        guests = [r for r in current["resources"] if r["type"] in ("lxc", "qemu")]
-        check(match(guests, vm, image.node), "new VM is no longer visible")
-        check_conflicts(api, guests, vm)
+        _, present = inspect_target(api, scope, vm)
+        check(present, "new VM is no longer visible")
         result = run.write(
             "configure network, operator key and first boot",
             api.call,
@@ -302,9 +273,10 @@ def clone(run, api, scope, vm, root, resume, enroll):
 
 
 def cluster_guests(api, scope, image):
-    cluster = status(api, scope)
-    rows = cluster["resources"]
-    check(cluster["quorate"], "cluster has no quorum")
+    clusters = [c for c in api.get("/cluster/status") if c["type"] == "cluster"]
+    check(len(clusters) == 1 and clusters[0]["name"] == scope, "unexpected PVE cluster")
+    check(clusters[0].get("quorate") == 1, "cluster has no quorum")
+    rows = api.resources()
     check(
         [r["status"] for r in rows if r["type"] == "node" and r["node"] == image.node]
         == ["online"],
@@ -360,12 +332,12 @@ class Guest:
         with run.step("infra.reservations"):
             config = verify(api, image, image)
             check(
-                disk_mb("qemu", config) <= vm.disk_gib * 1024,
+                boot_disk_mib(config) <= vm.disk_gib * 1024,
                 "cannot shrink template disk",
             )
             needed = vm.disk_gib * 1024
             if exists:
-                needed = max(0, needed - disk_mb("qemu", conf))
+                needed = max(0, needed - boot_disk_mib(conf))
             capacity(
                 api.get(root + "/storage"), image.storage, "images", needed * 1024**2
             )

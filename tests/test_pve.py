@@ -5,10 +5,11 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 import yaml
+from atlas_core.secrets import SecretResolutionError
 
 from talos import cli, guests, lifecycle, recipes
 from talos.cloud import allocations
-from talos.errors import SynchronizationError
+from talos.errors import OperationError
 from talos.images import import_id
 
 KEY = (
@@ -203,8 +204,17 @@ class Cluster:
 @pytest.fixture
 def pve(environment, monkeypatch):
     cluster = Cluster()
-    del environment.config["registry"]
-    environment.config["providers"]["proxmox"]["cloud"] = cluster.cloud
+    environment.config = {
+        "providers": {
+            "proxmox": {
+                "type": "proxmox",
+                "url": "https://pve.example.internal:8006",
+                "cluster": "demo",
+                "tls_server_name": "pve.example.org",
+                "cloud": cluster.cloud,
+            }
+        }
+    }
 
     def resolve(names):
         cluster.secrets.append(names)
@@ -212,7 +222,7 @@ def pve(environment, monkeypatch):
 
     def run(command, *args):
         environment.path.write_text(yaml.safe_dump(environment.config))
-        if command in {"provider-ctl", "image-ctl", "registry-ctl"}:
+        if command == "image-ctl":
             return cli.main(command, list(args))
         return cli.main("host-ctl", [command, *args])
 
@@ -224,17 +234,16 @@ def pve(environment, monkeypatch):
     monkeypatch.setattr(recipes, "invoke", delegate)
 
     environment.provider.get_many = resolve
-    environment.failure = cluster.handler
+    environment.handler = cluster.handler
     cluster.run = run
     return cluster
 
 
-def test_audit_and_status_need_no_registry_or_write_credentials(pve, capsys):
-    assert pve.run("provider-ctl", "status") == 0
-    assert "hidden" not in capsys.readouterr().out
+def test_image_status_uses_only_audit_credentials(pve, capsys):
     assert pve.run("image-ctl", "status") == 0
+    assert "hidden" not in capsys.readouterr().out
     assert not pve.writes
-    assert pve.secrets == [cli.token_names("proxmox", "api")] * 2
+    assert pve.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
 
 
 def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
@@ -415,7 +424,7 @@ def test_unknown_task_outcome_has_a_deadline(monkeypatch):
     times = iter([0, 1801])
     monkeypatch.setattr(guests.time, "monotonic", lambda: next(times))
     api = type("API", (), {"call": lambda *args, **kwargs: "UPID:node1:one:"})
-    with pytest.raises(SynchronizationError, match="timed out"):
+    with pytest.raises(OperationError, match="timed out"):
         guests.task(api, "node1", "/start")
 
 
@@ -434,15 +443,10 @@ def test_unknown_task_outcome_has_a_deadline(monkeypatch):
         ("build", "worker"),
         ("plan", "worker"),
         ("stop",),
-        ("provider-ctl", "status", "--apply"),
-        ("provider-ctl", "status", "--provider", "proxmox"),
         ("image-ctl", "status", "fc45"),
         ("image-ctl", "create", "fc45", "--apply"),
         ("image-ctl", "delete"),
         ("image-ctl", "create", "fc45", "--config", "file"),
-        ("registry-ctl", "sync", "--apply"),
-        ("registry-ctl", "sync", "proxmox"),
-        ("registry-ctl", "plan"),
     ],
 )
 def test_rejects_extra_inputs_before_io(pve, args):
@@ -517,7 +521,7 @@ def test_create_delegates_verified_host_and_aborts_before_monitoring(
         )
         calls.append(args[1])
         if args[1] == "dns-recursive":
-            raise SynchronizationError("failed")
+            raise OperationError("failed")
 
     monkeypatch.setattr(recipes, "invoke", invoke)
     assert pve.run("create", "worker") == 1
@@ -624,7 +628,7 @@ def test_deletion_verifies_backup_before_delete(
 
     def fail(*args, **kwargs):
         if args[2] == "authorize" and reason == "denied":
-            raise SynchronizationError("policy refused")
+            raise OperationError("policy refused")
         if args[2] == "verify-backup":
             if reason == "missing-backup":
                 pve.proof["state"] = "bound"
@@ -653,7 +657,7 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
             assert 110 not in pve.configs and args[1] == INCARNATION
             cleanup.append(args[0])
             if len(cleanup) == 1:
-                raise SynchronizationError("monitoring unavailable")
+                raise OperationError("monitoring unavailable")
         return original(atlas, name, *args, **kwargs)
 
     monkeypatch.setattr(recipes, "invoke", interrupt)
@@ -779,7 +783,7 @@ def test_delete_drains_every_member_before_shutdown(web, lifecycle_policy, monke
 def test_monitoring_failure_blocks_all_admissions(web, monkeypatch):
     def fail(atlas, command, *args, **kwargs):
         if command == "watch" and args[0] == "verify":
-            raise SynchronizationError("not monitored")
+            raise OperationError("not monitored")
 
     monkeypatch.setattr(recipes, "invoke", fail)
     assert web.run("create", "worker") == 1
@@ -851,30 +855,6 @@ def test_wrong_incarnation_cannot_reuse_pending_admission(web):
     web.unhealthy.clear()
     assert web.run("create", "worker") == 1
     assert not web.transitions
-
-
-def test_provider_status_all_or_one_without_physical_credentials(
-    pve, environment, capsys
-):
-    environment.config["providers"]["rack"] = {"type": "managed", "machines": {}}
-    assert pve.run("provider-ctl", "status", "rack") == 0
-    assert json.loads(capsys.readouterr().out) == [
-        {
-            "type": "managed",
-            "provider": "rack",
-            "machines": [],
-            "observation": "declared",
-        }
-    ]
-    assert pve.run("provider-ctl", "status", "unknown") == 2
-    assert not pve.requests and not pve.secrets
-    for args in [("demo",), ("proxmox",), ()]:
-        assert pve.run("provider-ctl", "status", *args) == 0
-        output = json.loads(capsys.readouterr().out)
-        assert [r["provider"] for r in output] == (
-            ["proxmox"] if args else ["proxmox", "rack"]
-        )
-        assert output[0]["cluster"] == "demo"
 
 
 def test_generations_coexist_and_only_unused_placement_is_removed(pve, capsys):
@@ -1074,7 +1054,7 @@ def test_image_placements_preflight_together_and_protect_all_references(
             )
         return other.handler(request)
 
-    environment.failure = route
+    environment.handler = route
     other.available = 0
     assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes and not other.writes
@@ -1108,3 +1088,74 @@ def test_image_drift_is_reported_without_replacing_the_old_generation(unused, ca
     for verb in ("create", "delete"):
         assert unused.run("image-ctl", verb, "fc45") == 1
     assert not unused.writes
+
+
+@pytest.mark.parametrize(
+    "verb", [("create", "worker"), ("image-ctl", "delete", "fc45")]
+)
+def test_host_and_image_changes_share_one_lock(pve, environment, verb):
+    environment.path.touch()
+    with cli.exclusive(environment.path, True):
+        assert pve.run(*verb) == 1
+    assert not pve.secrets and not pve.requests
+
+
+@pytest.mark.parametrize("status", [401, 403, 302, 500])
+def test_provider_errors_stop_before_mutation_and_hide_response(
+    pve, environment, status, capsys
+):
+    def fail(request):
+        return httpx.Response(
+            status, text="token-secret", headers={"Location": "https://other.example"}
+        )
+
+    environment.handler = fail
+    assert pve.run("create", "worker") == (1 if status == 500 else 2)
+    assert [request.method for request in environment.requests] == ["GET"]
+    out = capsys.readouterr()
+    assert "token-secret" not in out.out + out.err
+
+
+def test_secret_resolution_failure_stops_before_network(pve, environment, capsys):
+    def fail(names):
+        raise SecretResolutionError("token-secret")
+
+    environment.provider.get_many = fail
+    assert pve.run("image-ctl", "create", "fc45") == 2
+    assert not environment.requests
+    assert "token-secret" not in capsys.readouterr().err
+
+
+def test_incomplete_audit_visibility_cannot_authorize_writes(pve, monkeypatch):
+    read = pve.read
+
+    def restricted(path, params):
+        if path == "/access/permissions" and params["path"] == "/":
+            return {"/": {"Sys.Audit": 1}}
+        return read(path, params)
+
+    monkeypatch.setattr(pve, "read", restricted)
+    assert pve.run("image-ctl", "create", "fc45") == 2
+    assert not pve.writes
+
+
+def test_wrong_cluster_stops_host_and_image_actions(pve, environment):
+    environment.config["providers"]["proxmox"]["cluster"] = "another"
+    assert pve.run("create", "worker") == 1
+    assert pve.run("image-ctl", "create", "fc45") == 1
+    assert not pve.writes
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "providers: {}\nproviders: {}",
+        "providers: {lab: {type: proxmox, cluster: demo, url: 'https://user:secret@example.org'}}",
+        "providers: {lab: {type: managed, machines: {}}}\nunexpected: {}",
+    ],
+)
+def test_invalid_configuration_stops_before_network(environment, contents, capsys):
+    environment.path.write_text(contents)
+    assert cli.main("image-ctl", ["status"]) == 2
+    assert not environment.requests
+    assert "secret" not in capsys.readouterr().err

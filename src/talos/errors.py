@@ -9,5 +9,5 @@ class AuthenticationError(RuntimeError):
     """Credentials are unavailable or rejected."""
 
 
-class SynchronizationError(RuntimeError):
-    """An API operation or source normalization could not be completed."""
+class OperationError(RuntimeError):
+    """A recipe step failed or the observed state is unsafe."""

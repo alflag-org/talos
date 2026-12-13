@@ -6,7 +6,7 @@ from dataclasses import asdict
 from urllib.parse import quote
 
 from .cloud import VM, Template, allocations, identity
-from .errors import AuthenticationError, ConfigurationError, SynchronizationError
+from .errors import AuthenticationError, ConfigurationError, OperationError
 from .guests import (
     capacity,
     check,
@@ -293,7 +293,7 @@ def placements(settings, name):
 def execute(settings, action, name, api, emit):
     targets = list(placements(settings, name))
     if action == "delete" and any(consumers for _, _, consumers in targets):
-        raise SynchronizationError("image is referenced by a host recipe")
+        raise OperationError("image is referenced by a host recipe")
     role = {"status": "api", "create": "template", "delete": "template_delete"}[action]
     recipes = [ImageRecipe(p, i, api(p.alias, role), c) for p, i, c in targets]
     if action == "status":
@@ -303,7 +303,7 @@ def execute(settings, action, name, api, emit):
             try:
                 state = recipe.inspect()
                 del state["digest"]
-            except SynchronizationError as error:
+            except OperationError as error:
                 state = {"state": "conflict", "reason": str(error)}
                 failed = True
             results.append(

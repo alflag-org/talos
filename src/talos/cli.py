@@ -2,7 +2,6 @@
 
 import argparse
 import fcntl
-import json
 import sys
 from contextlib import ExitStack, contextmanager
 from functools import cache, partial
@@ -14,27 +13,20 @@ from atlas_core.secrets import (
     load_provider,
 )
 
-from . import guests, images
+from . import images
 from .config import load_config
-from .errors import AuthenticationError, ConfigurationError, SynchronizationError
+from .errors import AuthenticationError, ConfigurationError, OperationError
 from .http import client
 from .proxmox import Proxmox
 from .recipes import ACTIONS, HostRecipe
-from .registry import Registry
 from .runner import Run
-from .sync import synchronize
 from .targets import resolve
 
 CONFIG_PATH = Path("/etc/talos/config.yml")
 
-REGISTRY_SECRETS = (
-    "global_registry.access_client_id",
-    "global_registry.access_client_secret",
-)
-
 
 def credentials(names):
-    retrieved = load_provider().get_many(list(names))
+    retrieved = load_provider().get_many(names)
     if (
         not isinstance(retrieved, dict)
         or set(retrieved) != set(names)
@@ -60,7 +52,7 @@ def exclusive(path, enabled):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SynchronizationError("another recipe is active") from None
+            raise OperationError("another recipe is active") from None
         yield
 
 
@@ -74,19 +66,11 @@ def arguments(command, argv):
         parser.add_argument("action", choices=ACTIONS)
         parser.add_argument("host", metavar="HOST")
     elif command == "image-ctl":
+        parser.set_defaults(name=None)
         actions = parser.add_subparsers(dest="action", required=True)
         actions.add_parser("status", help="list image placements and consumers")
         for verb in ("create", "delete"):
             actions.add_parser(verb).add_argument("name", metavar="IMAGE")
-    elif command == "provider-ctl":
-        parser.add_argument("action", choices=["status"])
-        parser.add_argument("name", metavar="PROVIDER", nargs="?")
-    elif command == "registry-ctl":
-        parser.add_argument(
-            "action",
-            choices=["sync"],
-            help="create and update declared registry assets",
-        )
     else:
         parser.error("unknown command")
     return parser.parse_args(argv)
@@ -97,8 +81,7 @@ def dispatch(command, args, settings, stack, values, emit):
     def api(provider, role):
         source = settings.providers[provider]
         names = token_names(provider, role)
-        if names[0] not in values:
-            values.update(credentials(names))
+        values.update(credentials(names))
         session = stack.enter_context(
             client(source.proxmox_url, authorization(values, names))
         )
@@ -114,37 +97,8 @@ def dispatch(command, args, settings, stack, values, emit):
             Run(emit=emit), config, host, services, partial(api, config.alias)
         )
         recipe.execute(args.action)
-    elif command == "registry-ctl":
-        if not settings.registry_url or not settings.locations:
-            raise ConfigurationError(
-                "set registry.url and registry.locations before synchronization"
-            )
-        names = [
-            key
-            for provider in settings.locations
-            for key in token_names(provider, "api")
-        ]
-        values.update(credentials([*names, *REGISTRY_SECRETS]))
-        headers = {
-            "CF-Access-Client-Id": values[REGISTRY_SECRETS[0]],
-            "CF-Access-Client-Secret": values[REGISTRY_SECRETS[1]],
-        }
-        registry = Registry(stack.enter_context(client(settings.registry_url, headers)))
-        synchronize(settings, registry, api, Run(emit=emit))
-    elif command == "provider-ctl":
-        sources = settings.select(args.name)
-        clients = {p.alias: api(p.alias, "api") for p in sources if p.kind == "proxmox"}
-        rows = []
-        for p in sources:
-            info = (
-                guests.status(clients[p.alias], p.scope)
-                if p.kind == "proxmox"
-                else {"machines": sorted(p.cloud), "observation": "declared"}
-            )
-            rows.append({"provider": p.alias, "type": p.kind, **info})
-        emit(json.dumps(rows, sort_keys=True))
     else:
-        images.execute(settings, args.action, getattr(args, "name", None), api, emit)
+        images.execute(settings, args.action, args.name, api, emit)
 
 
 def main(command, argv=None):
@@ -170,7 +124,7 @@ def main(command, argv=None):
     except (ConfigurationError, AuthenticationError) as error:
         emit(f"Error: {error}", file=sys.stderr)
         return 2
-    except SynchronizationError as error:
+    except OperationError as error:
         emit(f"Error: {error}", file=sys.stderr)
         return 1
     except Exception:
