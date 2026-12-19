@@ -4,16 +4,11 @@ import re
 import time
 from contextlib import contextmanager
 
-from .errors import ConfigurationError, SynchronizationError
-
-
-class Deferred(Exception):
-    """A read-only preview has reached a change or a pending condition."""
+from .errors import ConfigurationError, OperationError
 
 
 class Run:
-    def __init__(self, *, preview, emit):
-        self.preview = preview
+    def __init__(self, *, emit):
         self.emit = emit
         self.seen = set()
         self.current = None
@@ -33,9 +28,6 @@ class Run:
         self.emit(f"BEGIN {name}")
         try:
             yield
-        except Deferred:
-            self.outcome = "DEFERRED"
-            raise
         except BaseException:
             self.outcome = "FAILED"
             raise
@@ -44,12 +36,9 @@ class Run:
             self.emit(f"{self.outcome} {name} ({time.monotonic() - start:.2f}s)")
 
     def write(self, description, action, /, *args, **kwargs):
-        """Stop before dispatch in preview. A failed request may have taken effect."""
+        """Dispatch once. A failed request may have taken effect."""
         if not self.current:
             raise ConfigurationError("mutation outside a recipe step")
-        if self.preview:
-            self.emit(f"PLAN {self.current} {description}")
-            raise Deferred
         self.emit(f"APPLY {self.current} {description}")
         result = action(*args, **kwargs)
         self.outcome = "APPLIED"
@@ -58,10 +47,7 @@ class Run:
     def wait(self, predicate, timeout):
         deadline = time.monotonic() + timeout
         while not predicate():
-            if self.preview:
-                self.emit(f"WAIT {self.current}")
-                raise Deferred
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise SynchronizationError("readiness deadline expired")
+                raise OperationError("readiness deadline expired")
             time.sleep(min(2, remaining))

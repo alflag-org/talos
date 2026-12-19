@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from .errors import ConfigurationError, SynchronizationError
+from .errors import ConfigurationError, OperationError
 
 
 def identifier(value):
@@ -23,10 +23,8 @@ def identifier(value):
 def command(value):
     if identifier(value) in {
         "host-ctl",
-        "image-prepare",
-        "provider-status",
+        "image-ctl",
         "provision",
-        "registry-sync",
     }:
         raise ConfigurationError("invalid or recursive Atlas adapter")
     return value
@@ -66,9 +64,7 @@ def invoke(atlas, name, *args, timeout=60, capture=False):
             stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.CalledProcessError):
-        raise SynchronizationError(
-            f"Atlas command {name} failed or timed out"
-        ) from None
+        raise OperationError(f"Atlas command {name} failed or timed out") from None
     return result.stdout
 
 
@@ -109,11 +105,11 @@ class AtlasService:
                 raise ValueError
             return State(data["active"], data["drained"], data["healthy"], initial)
         except (TypeError, ValueError, KeyError):
-            raise SynchronizationError("invalid service status or identity") from None
+            raise OperationError("invalid service status or identity") from None
 
     def ready(self, state):
         if not state.healthy:
-            raise SynchronizationError("service readiness or telemetry failed")
+            raise OperationError("service readiness or telemetry failed")
 
     def set_active(self, active):
         invoke(self.atlas, self.command, "admit" if active else "withdraw", *self.args)
@@ -162,7 +158,7 @@ class HAProxy:
                         return data.decode("utf-8")
         except (OSError, UnicodeError):
             pass
-        raise SynchronizationError("HAProxy runtime request failed")
+        raise OperationError("HAProxy runtime request failed")
 
     def state(self):
         rows = csv.DictReader(io.StringIO(self.request("show stat").removeprefix("# ")))
@@ -172,14 +168,14 @@ class HAProxy:
             if row.get("pxname") == self.backend and row.get("svname") == self.server
         ]
         if len(matches) != 1 or matches[0].get("addr") != self.endpoint:
-            raise SynchronizationError("HAProxy member identity mismatch")
+            raise OperationError("HAProxy member identity mismatch")
         row = matches[0]
         status = row.get("status")
         if (
             not re.fullmatch(r"MAINT|(?:UP|DOWN)(?: [0-9]+/[0-9]+)?", status or "")
             or not (row.get("scur") or "").isdecimal()
         ):
-            raise SynchronizationError("ambiguous HAProxy server state")
+            raise OperationError("ambiguous HAProxy server state")
         disabled = status == "MAINT"
         return State(not disabled, disabled and int(row["scur"]) == 0, status == "UP")
 
@@ -192,14 +188,14 @@ class HAProxy:
                 return
         except httpx.HTTPError:
             pass
-        raise SynchronizationError("direct member health probe failed")
+        raise OperationError("direct member health probe failed")
 
     def set_active(self, active):
         mode = "ready" if active else "maint"
         if self.request(
             f"set server {self.backend}/{self.server} state {mode}"
         ).strip():
-            raise SynchronizationError("HAProxy rejected the change")
+            raise OperationError("HAProxy rejected the change")
 
 
 def bindings(atlas, host):
@@ -243,7 +239,7 @@ def probe_dns(address, zone, *, recursive):
     try:
         reply, _ = dns.query.udp_with_fallback(query, address, timeout=5)
     except (OSError, dns.exception.DNSException):
-        raise SynchronizationError("DNS member query failed") from None
+        raise OperationError("DNS member query failed") from None
     required = dns.flags.RA if recursive else dns.flags.AA
     if (
         reply.rcode() != dns.rcode.NOERROR
@@ -253,4 +249,4 @@ def probe_dns(address, zone, *, recursive):
             for rr in reply.answer
         )
     ):
-        raise SynchronizationError("DNS member did not return the required SOA answer")
+        raise OperationError("DNS member did not return the required SOA answer")

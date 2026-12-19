@@ -1,4 +1,4 @@
-"""Load non-secret endpoint and synchronization settings."""
+"""Load provider settings and resolve host allocations."""
 
 import re
 from dataclasses import dataclass
@@ -28,16 +28,14 @@ ConfigLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _ma
 
 
 @dataclass(frozen=True)
-class Config:
-    provider: str
+class Provider:
+    alias: str
     kind: str
     atlas: str
     proxmox_url: str | None
     scope: str
     tls_server_name: str | None
     cloud: dict
-    registry_url: str | None
-    location: str | None
 
 
 def _text(value):
@@ -68,90 +66,66 @@ def _url(value):
     return value.rstrip("/")
 
 
-def host_provider(providers, host):
-    """A name must identify exactly one declared VM or preinstalled machine."""
-    matches = []
-    for alias, source in providers.items():
-        if source["type"] == "proxmox":
-            machines = source.get("cloud", {}).get("vms", {})
-        elif source["type"] == "managed":
-            machines = source["machines"]
-        else:
-            raise ConfigurationError("unknown provider type")
-        if not isinstance(machines, dict):
-            raise ConfigurationError("invalid machine declarations")
-        if host in machines:
-            matches.append(alias)
-    if len(matches) != 1:
-        raise ConfigurationError("host must have exactly one allocation")
-    return matches[0]
+@dataclass(frozen=True)
+class Settings:
+    providers: dict[str, Provider]
+
+    def host_provider(self, name):
+        matches = [
+            p
+            for p in self.providers.values()
+            if name in (p.cloud.get("vms", {}) if p.kind == "proxmox" else p.cloud)
+        ]
+        if len(matches) != 1:
+            raise ConfigurationError("host must have exactly one allocation")
+        return matches[0]
 
 
-def load_config(
-    path: Path, *, host=None, provider=None, registry_required=True
-) -> Config:
+def _provider(provider, source, atlas):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", provider):
+        raise ConfigurationError("invalid provider name")
+    kind = source["type"]
+    if kind == "proxmox":
+        if set(source) - {"type", "url", "cluster", "tls_server_name", "cloud"}:
+            raise ConfigurationError("invalid proxmox configuration keys")
+        url = _url(source["url"])
+        scope = _text(source["cluster"])
+        server_name = source.get("tls_server_name")
+        if server_name is not None and not re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", server_name
+        ):
+            raise ConfigurationError("invalid TLS server name")
+        cloud = source.get("cloud", {})
+    elif kind == "managed" and set(source) == {"type", "machines"}:
+        url = server_name = None
+        scope = provider
+        cloud = source["machines"]
+    else:
+        raise ConfigurationError("unsupported provider for this operation")
+    if not isinstance(cloud, dict) or (
+        kind == "proxmox" and not isinstance(cloud.get("vms", {}), dict)
+    ):
+        raise ConfigurationError("invalid provider settings")
+    return Provider(provider, kind, atlas, url, scope, server_name, cloud)
+
+
+def load_config(path: Path) -> Settings:
     try:
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
-        if not isinstance(raw, dict) or set(raw) - {"providers", "registry", "atlas"}:
+        if not isinstance(raw, dict) or set(raw) - {"providers", "atlas"}:
             raise ConfigurationError("invalid configuration keys")
-        providers = raw["providers"]
-        if not isinstance(providers, dict) or not providers:
-            raise ConfigurationError("at least one provider is required")
-        if host is not None:
-            provider = host_provider(providers, host)
-        elif provider is None and len(providers) == 1:
-            provider = next(iter(providers))
-        if provider not in providers or not re.fullmatch(
-            r"[a-z][a-z0-9-]{0,62}", provider
-        ):
-            raise ConfigurationError("select a configured --provider")
-        source = providers[provider]
-        kind = source["type"]
-        if kind == "proxmox":
-            if set(source) - {"type", "url", "cluster", "tls_server_name", "cloud"}:
-                raise ConfigurationError("invalid proxmox configuration keys")
-            url = _url(source["url"])
-            scope = _text(source["cluster"])
-            server_name = source.get("tls_server_name")
-            if server_name is not None and not re.fullmatch(
-                r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", server_name
-            ):
-                raise ConfigurationError("invalid TLS server name")
-            cloud = source.get("cloud", {})
-        elif (
-            kind == "managed"
-            and set(source) == {"type", "machines"}
-            and not registry_required
-        ):
-            url = server_name = None
-            scope = provider
-            cloud = source["machines"]
-        else:
-            raise ConfigurationError("unsupported provider for this operation")
         atlas = _text(raw.get("atlas", "/home/ops/.local/bin/atlas"))
-        if not Path(atlas).is_absolute() or not isinstance(cloud, dict):
-            raise ConfigurationError("invalid Atlas executable or provider settings")
-        registry = raw.get("registry", {})
-        if registry_required and not {"url", "location"} <= set(registry):
-            raise ConfigurationError(
-                "registry.location must select a verified existing Location"
-            )
-        if set(registry) - {"url", "location"}:
-            raise ConfigurationError("invalid registry configuration keys")
-        location = _text(registry["location"]) if "location" in registry else None
-        if location and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", location):
-            raise ConfigurationError("registry.location must be a Location slug")
-        return Config(
-            provider,
-            kind,
-            atlas,
-            url,
-            scope,
-            server_name,
-            cloud,
-            _url(registry["url"]) if "url" in registry else None,
-            location,
-        )
+        if not Path(atlas).is_absolute():
+            raise ConfigurationError("Atlas executable must be absolute")
+        entries = raw["providers"]
+        if not isinstance(entries, dict) or not entries:
+            raise ConfigurationError("at least one provider is required")
+        providers = {
+            name: _provider(name, source, atlas) for name, source in entries.items()
+        }
+        if len({p.scope for p in providers.values()}) != len(providers):
+            raise ConfigurationError("duplicate provider scope")
+        return Settings(providers)
     except ConfigurationError:
         raise
     except Exception:

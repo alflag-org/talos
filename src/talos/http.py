@@ -2,28 +2,28 @@
 
 import httpx
 
-from .errors import AuthenticationError, SynchronizationError
+from .errors import AuthenticationError, OperationError
 
 
-def request(client: httpx.Client, method: str, path: str, *, expected=200, **kwargs):
+def request(client: httpx.Client, method: str, path: str, **kwargs):
     try:
         response = client.request(method, path, **kwargs)
     except Exception:
         message = "API request failed"
         if method != "GET":
             message += "; write outcome unknown, observe current state before retrying"
-        raise SynchronizationError(message) from None
+        raise OperationError(message) from None
     if response.status_code in {401, 403} or 300 <= response.status_code < 400:
         raise AuthenticationError("API authentication was rejected or redirected")
-    if response.status_code != expected:
-        raise SynchronizationError(f"API {method} failed (HTTP {response.status_code})")
+    if response.status_code != 200:
+        raise OperationError(f"API {method} failed (HTTP {response.status_code})")
     try:
         return response.json()
     except Exception:
         message = "API returned invalid JSON"
         if method != "GET":
             message += "; write outcome unknown, observe current state before retrying"
-        raise SynchronizationError(message) from None
+        raise OperationError(message) from None
 
 
 def client(url, headers):

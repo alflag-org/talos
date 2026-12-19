@@ -1,4 +1,4 @@
 from talos.cli import main
 
 if __name__ == "__main__":
-    raise SystemExit(main("registry-sync"))
+    raise SystemExit(main("image-ctl"))

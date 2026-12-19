@@ -3,7 +3,7 @@
 import json
 from uuid import UUID
 
-from .errors import SynchronizationError
+from .errors import OperationError
 from .services import invoke
 
 
@@ -52,6 +52,4 @@ class Lifecycle:
                 raise ValueError
             return target, state
         except (AttributeError, TypeError, ValueError):
-            raise SynchronizationError(
-                "invalid allocation or backup evidence"
-            ) from None
+            raise OperationError("invalid allocation or backup evidence") from None

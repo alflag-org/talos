@@ -135,3 +135,51 @@ only `backed-up` permits cleanup, after fresh backup verification. Return
 `released` with the old identity for completed cleanup, or `absent` with a null
 target when no allocation exists. Both are no-ops only if the VM is absent.
 Reject stale or conflicting evidence and refuse reuse until release completes.
+
+## Image recipes
+
+An image name identifies one immutable Fedora Cloud x86_64 generation. Each
+provider declares its own placement in `cloud.templates`. A VM references the
+key in `cloud.vms.HOST.template`. The controller renders this example from
+[Provisioning](https://github.com/alflag-org/provisioning/blob/master/docs/fedora.md).
+
+```yaml
+cloud:
+  templates:
+    fedora-45-1-4:
+      release: 45
+      build: "1.4"
+      sha256: 50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
+      node: node1
+      storage: fast
+      import_storage: local
+      vmid: 9000
+  vms: {}
+```
+
+All placements of a name must agree on release, build and SHA-256. Give the
+next build a new name and a free VMID on each target cluster. Keep the old
+generation while any recipe uses it. Never change a running host's template
+reference to perform an upgrade.
+
+`image-ctl create IMAGE` checks every placement, downloads over verified HTTPS
+with the pinned checksum, imports the disk and converts the stopped guest into
+a template. A matching template is reused. The template description binds the
+placement fingerprint to the observed size and ctime of the verified download.
+An interrupted download or import without a matching template requires manual
+inspection. Talos never adopts a file by name.
+
+`image-ctl status` reports `missing`, `ready`, `orphan` or `conflict` for each
+placement. `hosts` lists declared consumers, even when stopped or absent.
+`references` reports current and pending guest references. A null
+`linked_volumes` means the token cannot inspect the complete volume list.
+
+Remove host references only after retiring the hosts. Leave image placements
+declared until `image-ctl delete IMAGE` succeeds. The deletion token needs
+`Datastore.Allocate` on the image store for complete listings and on the import
+store to remove a retained download. Restrict this token to the managed stores
+and template VMIDs. Protection, snapshots, unknown disks, changes, locks,
+linked volumes and guest references block deletion. Talos checks the template
+again after removing the verified import and confirms absence after deletion.
+A missing placement needs no writes. A failed placement can leave earlier
+changes in place. Inspect the reported state and rerun the same command.

@@ -88,16 +88,16 @@ def public_key(value):
     return f"{kind} {encoded}"
 
 
-def allocation(cloud, kind, name):
+def allocations(cloud):
     try:
-        return _select(cloud, kind, name)
+        return _allocations(cloud)
     except ConfigurationError:
         raise
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         raise ConfigurationError("invalid cloud allocation fields") from None
 
 
-def _select(cloud, kind, name):
+def _allocations(cloud):
     require(set(cloud) == {"templates", "vms"}, "sections")
     targets = {}
     ids, addresses = set(), set()
@@ -163,6 +163,4 @@ def _select(cloud, kind, name):
                 tuple(dns),
                 public_key(entry["ssh_key"]),
             )
-    target = targets.get(name)
-    require(isinstance(target, {"template": Template, "vm": VM}[kind]), "target")
-    return target
+    return targets
