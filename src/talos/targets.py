@@ -97,6 +97,8 @@ def resolve(config, action, name):
         validate_zone(ops.get("dns_zone"))
     if "monitoring" in components or "monitoring" in ops:
         command(ops.get("monitoring"))
+    if action == "delete" and host.vm and host.vm.external_scsi1:
+        raise ConfigurationError("cannot delete a VM with an external volume")
     if action == "delete" and "lifecycle" not in ops:
         raise ConfigurationError("deletion requires an allocation and backup policy")
     if "lifecycle" in ops:

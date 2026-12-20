@@ -70,6 +70,15 @@ also cancels pending admission. Updates check the Proxmox configuration digest
 and require the VM token. A subsequent build preserves the existing membership.
 `start` never admits traffic. Use `host-ctl in HOST` to return from maintenance.
 
+## Externally attached storage
+
+Create the VM with its boot disk first. After attaching a dedicated disk to
+`scsi1` outside Talos, declare its exact Proxmox volume ID in the VM field
+`external_scsi1`. Refresh the controller before reapplying configuration.
+Talos checks the attachment without changing the original clone identity.
+A missing or different volume blocks convergence. An allocation with this
+field cannot be cloned or deleted by Talos. Other extra disks remain disallowed.
+
 ## Monitoring
 
 Talos invokes `COMMAND ACTION TARGET HOST ADDRESS` with the full machine
