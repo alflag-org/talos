@@ -15,6 +15,14 @@ from .services import (
     validate_zone,
 )
 
+COMPONENTS = (
+    "applications",
+    "dns-recursive",
+    "dns-authoritative",
+    "gameap-daemon",
+    "monitoring",
+)
+
 
 @dataclass(frozen=True)
 class Host:
@@ -78,10 +86,7 @@ def resolve(config, action, name):
     components = ops.get("components", [])
     if not (
         isinstance(components, list)
-        and all(
-            x in ("applications", "dns-recursive", "dns-authoritative", "monitoring")
-            for x in components
-        )
+        and all(component in COMPONENTS for component in components)
         and len(set(components)) == len(components)
     ):
         raise ConfigurationError("invalid provisioning components")
@@ -92,6 +97,8 @@ def resolve(config, action, name):
         validate_zone(ops.get("dns_zone"))
     if "monitoring" in components or "monitoring" in ops:
         command(ops.get("monitoring"))
+    if action == "delete" and host.vm and host.vm.external_scsi1:
+        raise ConfigurationError("cannot delete a VM with an external volume")
     if action == "delete" and "lifecycle" not in ops:
         raise ConfigurationError("deletion requires an allocation and backup policy")
     if "lifecycle" in ops:

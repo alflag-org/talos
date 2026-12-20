@@ -246,6 +246,36 @@ def test_image_status_uses_only_audit_credentials(pve, capsys):
     assert pve.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
 
 
+def test_prepare_daemon_delegates_after_foundation_without_admission(pve):
+    pve.cloud["vms"]["worker"]["operations"]["components"] = ["gameap-daemon"]
+    assert pve.run("create", "worker") == 0
+    assert [step[2] for step in pve.delegated] == ["foundation", "gameap-daemon"]
+
+
+def test_external_disk_is_observed_only_after_explicit_attachment(pve):
+    vm = pve.cloud["vms"]["worker"]
+    assert pve.run("create", "worker") == 0
+    writes = list(pve.writes)
+    config = pve.configs[110]
+    config["scsi1"] = "fast:vm-110-disk-1,size=100G"
+    assert pve.run("create", "worker") == 1
+    vm["external_scsi1"] = "fast:vm-110-disk-1"
+    assert pve.run("create", "worker") == 0
+    vm["operations"]["lifecycle"] = "allocation"
+    assert pve.run("delete", "worker") == 2
+    config["scsi1"] = "fast:vm-110-disk-2,size=100G"
+    assert pve.run("create", "worker") == 1
+    del config["scsi1"]
+    assert pve.run("create", "worker") == 1
+    assert pve.writes == writes
+
+
+def test_external_disk_is_never_created_or_adopted_on_a_new_clone(pve):
+    pve.cloud["vms"]["worker"]["external_scsi1"] = "fast:vm-110-disk-1"
+    assert pve.run("create", "worker") == 1
+    assert not pve.writes
+
+
 def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert pve.run("image-ctl", "create", "fc45") == 0
     download = pve.writes[0][2]
@@ -283,6 +313,8 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
         ("vmid", 9000),
         ("cores", True),
         ("disk_gib", -1),
+        ("external_scsi1", None),
+        ("external_scsi1", "fast:vm-110-disk-1,size=100G"),
         ("address", "192.0.2.0/24"),
         ("gateway", "192.0.3.1"),
         ("ssh_key", KEY + "\n" + KEY),

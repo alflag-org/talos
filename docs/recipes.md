@@ -35,7 +35,7 @@ operations:
 | --- | --- |
 | `services` | Required mapping. Use `{}` only for a host with no members. Every operation uses the entire set. |
 | `on_create` | Defaults to `standby`. Select `serving` to admit the declared members on the first successful build. Requires at least one member. |
-| `components` | Ordered, unique subset of `applications`, `monitoring` and one of `dns-recursive` or `dns-authoritative`. Foundation always runs first. |
+| `components` | Ordered, unique subset of `applications`, `gameap-daemon`, `monitoring` and one of `dns-recursive` or `dns-authoritative`. Foundation always runs first. |
 | `dns_zone` | Absolute zone name for the direct SOA probe required by a DNS component. |
 | `monitoring` | Atlas command for registration and health checks. Required for the monitoring component. |
 | `lifecycle` | VM allocation and backup command. Required for deletion. |
@@ -69,6 +69,15 @@ before changing any member, including when withdrawal later fails. Shutdown
 also cancels pending admission. Updates check the Proxmox configuration digest
 and require the VM token. A subsequent build preserves the existing membership.
 `start` never admits traffic. Use `host-ctl in HOST` to return from maintenance.
+
+## Externally attached storage
+
+Create the VM with its boot disk first. After attaching a dedicated disk to
+`scsi1` outside Talos, declare its exact Proxmox volume ID in the VM field
+`external_scsi1`. Refresh the controller before reapplying configuration.
+Talos checks the attachment without changing the original clone identity.
+A missing or different volume blocks convergence. An allocation with this
+field cannot be cloned or deleted by Talos. Other extra disks remain disallowed.
 
 ## Monitoring
 

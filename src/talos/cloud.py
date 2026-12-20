@@ -43,10 +43,14 @@ class VM:
     gateway: str
     dns: tuple[str, ...]
     ssh_key: str
+    external_scsi1: str | None = None
 
 
 def identity(target):
-    payload = json.dumps(asdict(target), sort_keys=True).encode()
+    allocation = asdict(target)
+    # An externally attached volume can be declared after the original clone.
+    allocation.pop("external_scsi1", None)
+    payload = json.dumps(allocation, sort_keys=True).encode()
     return "talos-" + hashlib.sha256(payload).hexdigest()
 
 
@@ -105,10 +109,19 @@ def _allocations(cloud):
         for key, entry in cloud[section].items():
             label(key, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
             require(isinstance(entry, dict), "entry")
-            if cls is VM and "operations" in entry:
+            if cls is VM:
                 # Operational policy can change without replacing the VM.
                 entry = dict(entry)
-                require(isinstance(entry.pop("operations"), dict), "operations")
+                if "operations" in entry:
+                    require(isinstance(entry.pop("operations"), dict), "operations")
+                if "external_scsi1" in entry:
+                    label(
+                        entry["external_scsi1"],
+                        "external_scsi1",
+                        r"[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_./-]+",
+                    )
+                else:
+                    entry["external_scsi1"] = None
             require(set(entry) == {f.name for f in fields(cls)} - {"name"}, "keys")
             vmid = number(entry["vmid"], 100, 999999999, "vmid")
             require(key not in targets and vmid not in ids, "duplicate name or VMID")
@@ -162,5 +175,6 @@ def _allocations(cloud):
                 str(gateway),
                 tuple(dns),
                 public_key(entry["ssh_key"]),
+                entry["external_scsi1"],
             )
     return targets

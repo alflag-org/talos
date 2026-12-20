@@ -134,6 +134,18 @@ def verify(api, target, image, *, creating=False):
             expected += "-initializing"
         elif description != expected:
             expected = enrolling(target, config)
+    devices = {"scsi0", "ide2", "net0", "ipconfig0"}
+    if isinstance(target, VM) and target.external_scsi1:
+        check(
+            not creating
+            and "scsi1" in config
+            and volume(config, "scsi1") == target.external_scsi1
+            and target.external_scsi1
+            not in (volume(config, "scsi0"), volume(config, "ide2"))
+            and properties(config["scsi1"]).get("media", "disk") == "disk",
+            "expected the declared external data volume on scsi1",
+        )
+        devices.add("scsi1")
     size = boot_disk_mib(config)
     check(
         config.get("name") == target.name
@@ -154,7 +166,7 @@ def verify(api, target, image, *, creating=False):
         )
         and not any(
             re.fullmatch(r"(?:ide|scsi|sata|virtio|net|ipconfig)\d+", k)
-            and k not in {"scsi0", "ide2", "net0", "ipconfig0"}
+            and k not in devices
             for k in config
         ),
         "guest identity or disk configuration differs, refusing to adopt or change it",
@@ -318,6 +330,7 @@ class Guest:
                     return
                 # Resume only a verified offline clone with the original marker.
                 verify(api, vm, image, creating=True)
+        check(not vm.external_scsi1, "external data volumes require an existing VM")
         missing_image = not match(guests, image, self.node)
         recipe = template() if missing_image else None
         before_clone()
@@ -418,6 +431,7 @@ class Guest:
         check(not stopped or state == "stopped", "shutdown required before deletion")
         check(
             not config.get("protection")
+            and "scsi1" not in config
             and not any(
                 re.fullmatch(r"(?:unused|efidisk|tpmstate)\d+", key) for key in config
             ),
