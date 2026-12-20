@@ -15,6 +15,14 @@ from .services import (
     validate_zone,
 )
 
+COMPONENTS = (
+    "applications",
+    "dns-recursive",
+    "dns-authoritative",
+    "gameap-daemon",
+    "monitoring",
+)
+
 
 @dataclass(frozen=True)
 class Host:
@@ -78,10 +86,7 @@ def resolve(config, action, name):
     components = ops.get("components", [])
     if not (
         isinstance(components, list)
-        and all(
-            x in ("applications", "dns-recursive", "dns-authoritative", "monitoring")
-            for x in components
-        )
+        and all(component in COMPONENTS for component in components)
         and len(set(components)) == len(components)
     ):
         raise ConfigurationError("invalid provisioning components")

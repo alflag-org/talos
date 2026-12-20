@@ -35,7 +35,7 @@ operations:
 | --- | --- |
 | `services` | Required mapping. Use `{}` only for a host with no members. Every operation uses the entire set. |
 | `on_create` | Defaults to `standby`. Select `serving` to admit the declared members on the first successful build. Requires at least one member. |
-| `components` | Ordered, unique subset of `applications`, `monitoring` and one of `dns-recursive` or `dns-authoritative`. Foundation always runs first. |
+| `components` | Ordered, unique subset of `applications`, `gameap-daemon`, `monitoring` and one of `dns-recursive` or `dns-authoritative`. Foundation always runs first. |
 | `dns_zone` | Absolute zone name for the direct SOA probe required by a DNS component. |
 | `monitoring` | Atlas command for registration and health checks. Required for the monitoring component. |
 | `lifecycle` | VM allocation and backup command. Required for deletion. |

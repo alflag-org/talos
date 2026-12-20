@@ -246,6 +246,12 @@ def test_image_status_uses_only_audit_credentials(pve, capsys):
     assert pve.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
 
 
+def test_prepare_daemon_delegates_after_foundation_without_admission(pve):
+    pve.cloud["vms"]["worker"]["operations"]["components"] = ["gameap-daemon"]
+    assert pve.run("create", "worker") == 0
+    assert [step[2] for step in pve.delegated] == ["foundation", "gameap-daemon"]
+
+
 def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     assert pve.run("image-ctl", "create", "fc45") == 0
     download = pve.writes[0][2]
