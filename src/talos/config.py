@@ -1,41 +1,38 @@
-"""Load provider settings and resolve host allocations."""
+"""Validate Python definitions before requesting credentials or contacting providers."""
 
-import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
-import yaml
-
+from .cloud import Template, label, number, require, validate_template, validate_vm
 from .errors import ConfigurationError
+from .targets import Host, Machine, Target, validate_recipe
 
 
-class ConfigLoader(yaml.SafeLoader):
-    """Reject duplicate YAML keys rather than silently replacing settings."""
-
-
-def _mapping(loader, node, deep=False):
-    result = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in result:
-            raise ConfigurationError("duplicate configuration key")
-        result[key] = loader.construct_object(value_node, deep=deep)
-    return result
-
-
-ConfigLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
-
-
-@dataclass(frozen=True)
-class Provider:
+@dataclass(frozen=True, kw_only=True)
+class ProxmoxProvider:
     alias: str
-    kind: str
-    atlas: str
-    proxmox_url: str | None
-    scope: str
-    tls_server_name: str | None
-    cloud: dict
+    cluster: str
+    url: str
+    tls_server_name: str | None = None
+    templates: tuple[Template, ...] = ()
+    hosts: tuple[Host, ...] = ()
+
+    @property
+    def scope(self):
+        return self.cluster
+
+
+@dataclass(frozen=True, kw_only=True)
+class ManagedProvider:
+    alias: str
+    hosts: tuple[Host, ...]
+
+    @property
+    def scope(self):
+        return self.alias
 
 
 def _text(value):
@@ -66,67 +63,96 @@ def _url(value):
     return value.rstrip("/")
 
 
-@dataclass(frozen=True)
-class Settings:
-    providers: dict[str, Provider]
+def _validate_provider(provider):
+    label(provider.alias, "provider", r"[a-z][a-z0-9-]{0,62}")
+    if isinstance(provider, ManagedProvider):
+        return
+    require(isinstance(provider, ProxmoxProvider), "provider")
+    require(_url(provider.url) == provider.url.rstrip("/"), "url")
+    require(_text(provider.cluster) == provider.cluster, "cluster")
+    if provider.tls_server_name is not None:
+        label(
+            provider.tls_server_name,
+            "TLS server name",
+            r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?",
+        )
+    require(isinstance(provider.templates, tuple), "templates")
+    for image in provider.templates:
+        validate_template(image)
+    resources = (*provider.templates, *(h.machine for h in provider.hosts))
+    for item in resources:
+        label(item.name, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+        number(item.vmid, 100, 999999999, "vmid")
+    require(len({item.vmid for item in resources}) == len(resources), "duplicate VMID")
+    require(len({item.name for item in resources}) == len(resources), "duplicate name")
 
-    def host_provider(self, name):
-        matches = [
-            p
-            for p in self.providers.values()
-            if name in (p.cloud.get("vms", {}) if p.kind == "proxmox" else p.cloud)
-        ]
-        if len(matches) != 1:
+
+class Infrastructure:
+    """An in-memory snapshot of a site's reviewed placements and recipes."""
+
+    def __init__(self, providers, *, atlas, secrets):
+        self.providers = {}
+        self._hosts = {}
+        self.atlas = str(atlas)
+        self.secrets = secrets
+        require(Path(self.atlas).is_absolute(), "Atlas executable")
+        try:
+            self._register(providers)
+        except ConfigurationError:
+            raise
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            raise ConfigurationError("invalid infrastructure definition") from None
+
+    def _register(self, providers):
+        scopes, addresses, identities = set(), set(), set()
+        generations = {}
+        for provider in providers:
+            _validate_provider(provider)
+            require(
+                provider.alias not in self.providers and provider.scope not in scopes,
+                "duplicate provider or scope",
+            )
+            if isinstance(provider, ProxmoxProvider):
+                for image in provider.templates:
+                    generation = image.release, image.build, image.sha256
+                    require(
+                        generations.setdefault(image.name, generation) == generation,
+                        "one image name must identify one generation",
+                    )
+            scopes.add(provider.scope)
+            self.providers[provider.alias] = provider
+            require(isinstance(provider.hosts, tuple), "hosts")
+            for host in provider.hosts:
+                machine = host.machine
+                name = label(machine.name, "host", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+                require(name not in self._hosts, "duplicate host")
+                if isinstance(provider, ManagedProvider):
+                    require(isinstance(machine, Machine), "physical machine")
+                    uid = UUID(machine.uuid)
+                    require(uid.int and uid not in identities, "physical UUID")
+                    identities.add(uid)
+                    require(
+                        str(IPv4Address(machine.address)) == machine.address, "address"
+                    )
+                    target = Target(
+                        name, f"{provider.scope}/{uid}", machine.address, host.recipe
+                    )
+                else:
+                    validate_vm(machine, provider.templates)
+                    target = Target(
+                        name,
+                        f"{provider.scope}/{machine.template.node}/{machine.vmid}",
+                        machine.address.split("/")[0],
+                        host.recipe,
+                        machine,
+                    )
+                require(target.address not in addresses, "duplicate address")
+                addresses.add(target.address)
+                validate_recipe(target)
+                self._hosts[name] = provider, target
+        require(self.providers, "at least one provider")
+
+    def host(self, name):
+        if name not in self._hosts:
             raise ConfigurationError("host must have exactly one allocation")
-        return matches[0]
-
-
-def _provider(provider, source, atlas):
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", provider):
-        raise ConfigurationError("invalid provider name")
-    kind = source["type"]
-    if kind == "proxmox":
-        if set(source) - {"type", "url", "cluster", "tls_server_name", "cloud"}:
-            raise ConfigurationError("invalid proxmox configuration keys")
-        url = _url(source["url"])
-        scope = _text(source["cluster"])
-        server_name = source.get("tls_server_name")
-        if server_name is not None and not re.fullmatch(
-            r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", server_name
-        ):
-            raise ConfigurationError("invalid TLS server name")
-        cloud = source.get("cloud", {})
-    elif kind == "managed" and set(source) == {"type", "machines"}:
-        url = server_name = None
-        scope = provider
-        cloud = source["machines"]
-    else:
-        raise ConfigurationError("unsupported provider for this operation")
-    if not isinstance(cloud, dict) or (
-        kind == "proxmox" and not isinstance(cloud.get("vms", {}), dict)
-    ):
-        raise ConfigurationError("invalid provider settings")
-    return Provider(provider, kind, atlas, url, scope, server_name, cloud)
-
-
-def load_config(path: Path) -> Settings:
-    try:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=ConfigLoader)
-        if not isinstance(raw, dict) or set(raw) - {"providers", "atlas"}:
-            raise ConfigurationError("invalid configuration keys")
-        atlas = _text(raw.get("atlas", "/home/ops/.local/bin/atlas"))
-        if not Path(atlas).is_absolute():
-            raise ConfigurationError("Atlas executable must be absolute")
-        entries = raw["providers"]
-        if not isinstance(entries, dict) or not entries:
-            raise ConfigurationError("at least one provider is required")
-        providers = {
-            name: _provider(name, source, atlas) for name, source in entries.items()
-        }
-        if len({p.scope for p in providers.values()}) != len(providers):
-            raise ConfigurationError("duplicate provider scope")
-        return Settings(providers)
-    except ConfigurationError:
-        raise
-    except Exception:
-        raise ConfigurationError("configuration could not be read") from None
+        return self._hosts[name]

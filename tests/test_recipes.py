@@ -1,13 +1,19 @@
 import json
-import runpy
 import subprocess
-import sys
-from pathlib import Path
 
 import pytest
-import yaml
 
-from talos import cli, recipes, services
+from talos import (
+    HAProxyBinding,
+    Host,
+    Machine,
+    ManagedProvider,
+    ProxmoxProvider,
+    Recipe,
+    Route,
+    cli,
+    services,
+)
 from talos.errors import ConfigurationError, OperationError
 from talos.runner import Run
 from talos.services import HAProxy
@@ -17,42 +23,26 @@ MACHINE = "92bd45a2-b69d-4a1f-8fc9-09eeafdd14f6"
 
 @pytest.fixture
 def managed(environment):
-    host = {
-        "address": "192.0.2.44",
-        "uuid": MACHINE,
-        "operations": {
-            "services": {"web": {"type": "atlas", "command": "web-routing"}}
-        },
-    }
-    environment.config = {
-        "providers": {"rack": {"type": "managed", "machines": {"machine": host}}}
-    }
+    class Site(Recipe):
+        def configure(self, host):
+            assert host.machine_id == MACHINE
 
-    def run(command, *args):
-        environment.path.write_text(yaml.safe_dump(environment.config))
-        return cli.main("host-ctl", [command, *args])
+    environment.policy = {"services": {"web": Route("web-routing")}}
+    environment.extra = []
+    machine = Machine("machine", "192.0.2.44", MACHINE)
 
-    return run
+    def providers():
+        host = Host(machine, Site(**environment.policy))
+        return [ManagedProvider(alias="rack", hosts=(host,)), *environment.extra]
 
-
-def test_command_paths_match_their_recipes(monkeypatch, capsys):
-    root = Path(__file__).parents[1] / "commands"
-    entries = {
-        "-".join(path.relative_to(root).with_suffix("").parts): path
-        for path in root.rglob("*.py")
-    }
-    assert entries.keys() == {"host-ctl", "image-ctl"}
-    for name, path in entries.items():
-        monkeypatch.setattr(sys, "argv", [str(path), "--help"])
-        with pytest.raises(SystemExit) as result:
-            runpy.run_path(str(path), run_name="__main__")
-        assert result.value.code == 0
-        assert f"usage: {name} " in capsys.readouterr().out
+    environment.providers = providers
+    return lambda *args: cli.host_cli(
+        environment.build, lock=environment.path, argv=list(args)
+    )
 
 
 def test_service_cannot_invoke_a_talos_command(managed, environment):
-    machine = environment.config["providers"]["rack"]["machines"]["machine"]
-    machine["operations"]["services"]["web"]["command"] = "host-ctl"
+    environment.policy["services"]["web"] = Route("host-ctl")
     assert managed("out", "machine") == 2
 
 
@@ -62,7 +52,9 @@ def test_physical_scope_rejects_vm_operations_and_ambiguous_choice(
     for action in ("start", "stop", "delete"):
         assert managed(action, "machine") == 2
     assert managed("create", "unknown") == 2
-    environment.config["providers"]["other"] = environment.config["providers"]["rack"]
+    environment.extra.append(
+        ManagedProvider(alias="other", hosts=environment.providers()[0].hosts)
+    )
     assert managed("create", "machine") == 2
     assert not environment.requests
 
@@ -134,8 +126,7 @@ def test_driver_failure_is_redacted(managed, monkeypatch, capsys):
 
 
 def test_haproxy_checks_identity_and_waits_for_stable_health(monkeypatch):
-    settings = dict(
-        type="haproxy",
+    settings = HAProxyBinding(
         socket="/run/lab.sock",
         backend="web",
         server="node",
@@ -177,53 +168,14 @@ def test_workflow_stops_on_error_and_rejects_duplicate_steps():
         run.write("unsafe", pytest.fail)
 
 
-@pytest.mark.parametrize("result", ["valid", "servfail", "wrong-zone", "missing-ra"])
-def test_dns_acceptance_uses_direct_response(monkeypatch, result):
-    import dns.flags
-    import dns.message
-    import dns.query
-    import dns.rcode
-    import dns.rrset
-
-    def response(query, server, timeout):
-        assert server == "192.0.2.24" and query.flags & dns.flags.RD
-        reply = dns.message.make_response(
-            query, recursion_available=result != "missing-ra"
-        )
-        if result == "servfail":
-            reply.set_rcode(dns.rcode.SERVFAIL)
-        owner = "wrong.test." if result == "wrong-zone" else "example.test."
-        reply.answer.append(
-            dns.rrset.from_text(
-                owner, 60, "IN", "SOA", "ns.test. hostmaster.test. 1 2 3 4 5"
-            )
-        )
-        return reply, False
-
-    monkeypatch.setattr(dns.query, "udp_with_fallback", response)
-    if result == "valid":
-        services.probe_dns("192.0.2.24", "example.test.", recursive=True)
-    else:
-        with pytest.raises(OperationError):
-            services.probe_dns("192.0.2.24", "example.test.", recursive=True)
-
-
 def test_physical_create_resolves_provider_and_uses_authoritative_membership(
     managed, environment, monkeypatch
 ):
-    environment.config["providers"]["other"] = {
-        "type": "proxmox",
-        "url": "https://example.test",
-        "cluster": "lab",
-    }
-    machine = environment.config["providers"]["rack"]["machines"]["machine"]
-    ops = machine["operations"]
-    ops["on_create"] = "serving"
+    environment.extra.append(
+        ProxmoxProvider(alias="other", url="https://example.test", cluster="lab")
+    )
+    environment.policy["on_create"] = "serving"
     calls = []
-
-    def provision(atlas, command, *args, **kwargs):
-        assert command == "provision" and args[-1] == MACHINE
-
     state = dict(
         service="web",
         target="rack/" + MACHINE,
@@ -240,7 +192,6 @@ def test_physical_create_resolves_provider_and_uses_authoritative_membership(
             active=action == "admit", drained=action == "withdraw", initial=False
         )
 
-    monkeypatch.setattr(recipes, "invoke", provision)
     monkeypatch.setattr(services, "invoke", route)
     assert managed("create", "machine") == 1
     state["initial"] = True

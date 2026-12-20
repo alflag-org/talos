@@ -15,7 +15,7 @@ class Lifecycle:
     def call(self, action, identity, *, capture=False):
         return invoke(
             self.atlas,
-            self.host.operations["lifecycle"],
+            self.host.recipe.lifecycle,
             action,
             identity,
             self.host.name,

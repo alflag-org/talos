@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from ipaddress import IPv4Address, IPv4Interface
 
 from .errors import ConfigurationError
@@ -92,89 +92,41 @@ def public_key(value):
     return f"{kind} {encoded}"
 
 
-def allocations(cloud):
-    try:
-        return _allocations(cloud)
-    except ConfigurationError:
-        raise
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        raise ConfigurationError("invalid cloud allocation fields") from None
+def validate_template(image):
+    require(isinstance(image, Template), "template")
+    label(image.node, "node", r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
+    label(image.storage, "storage")
+    label(image.import_storage, "import_storage")
+    number(image.release, 40, 999, "release")
+    label(image.build, "build", r"\d{1,3}\.\d{1,3}")
+    label(image.sha256, "sha256", r"[a-f0-9]{64}")
 
 
-def _allocations(cloud):
-    require(set(cloud) == {"templates", "vms"}, "sections")
-    targets = {}
-    ids, addresses = set(), set()
-    for cls, section in ((Template, "templates"), (VM, "vms")):
-        for key, entry in cloud[section].items():
-            label(key, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-            require(isinstance(entry, dict), "entry")
-            if cls is VM:
-                # Operational policy can change without replacing the VM.
-                entry = dict(entry)
-                if "operations" in entry:
-                    require(isinstance(entry.pop("operations"), dict), "operations")
-                if "external_scsi1" in entry:
-                    label(
-                        entry["external_scsi1"],
-                        "external_scsi1",
-                        r"[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_./-]+",
-                    )
-                else:
-                    entry["external_scsi1"] = None
-            require(set(entry) == {f.name for f in fields(cls)} - {"name"}, "keys")
-            vmid = number(entry["vmid"], 100, 999999999, "vmid")
-            require(key not in targets and vmid not in ids, "duplicate name or VMID")
-            ids.add(vmid)
-            if cls is Template:
-                targets[key] = Template(
-                    key,
-                    vmid,
-                    label(entry["node"], "node", r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}"),
-                    label(entry["storage"], "storage"),
-                    label(entry["import_storage"], "import_storage"),
-                    number(entry["release"], 40, 999, "release"),
-                    label(entry["build"], "build", r"\d{1,3}\.\d{1,3}"),
-                    label(entry["sha256"], "sha256", r"[a-f0-9]{64}"),
-                )
-                continue
-            template = targets.get(entry["template"])
-            require(isinstance(template, Template), "template")
-            address = IPv4Interface(entry["address"])
-            gateway = IPv4Address(entry["gateway"])
-            network = address.network
-            require(
-                str(address) == entry["address"]
-                and str(gateway) == entry["gateway"]
-                and gateway in network
-                and len(
-                    {
-                        network.network_address,
-                        network.broadcast_address,
-                        gateway,
-                        address.ip,
-                    }
-                )
-                == 4
-                and address.ip not in addresses,
-                "address or gateway",
-            )
-            addresses.add(address.ip)
-            dns = entry["dns"]
-            require(isinstance(dns, list) and 1 <= len(dns) <= 3, "dns")
-            require(all(str(IPv4Address(ip)) == ip for ip in dns), "dns")
-            targets[key] = VM(
-                key,
-                vmid,
-                template,
-                number(entry["cores"], 1, 128, "cores"),
-                number(entry["memory_mib"], 1024, 1048576, "memory_mib"),
-                number(entry["disk_gib"], 5, 65536, "disk_gib"),
-                label(entry["bridge"], "bridge", r"[A-Za-z][A-Za-z0-9_-]{0,14}"),
-                str(address),
-                str(gateway),
-                tuple(dns),
-                public_key(entry["ssh_key"]),
-                entry["external_scsi1"],
-            )
-    return targets
+def validate_vm(vm, templates):
+    require(isinstance(vm, VM) and vm.template in templates, "template")
+    number(vm.cores, 1, 128, "cores")
+    number(vm.memory_mib, 1024, 1048576, "memory_mib")
+    number(vm.disk_gib, 5, 65536, "disk_gib")
+    label(vm.bridge, "bridge", r"[A-Za-z][A-Za-z0-9_-]{0,14}")
+    if vm.external_scsi1 is not None:
+        label(
+            vm.external_scsi1,
+            "external_scsi1",
+            r"[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_./-]+",
+        )
+    address = IPv4Interface(vm.address)
+    gateway = IPv4Address(vm.gateway)
+    network = address.network
+    require(
+        str(address) == vm.address
+        and str(gateway) == vm.gateway
+        and gateway in network
+        and len(
+            {network.network_address, network.broadcast_address, gateway, address.ip}
+        )
+        == 4,
+        "address or gateway",
+    )
+    require(isinstance(vm.dns, tuple) and 1 <= len(vm.dns) <= 3, "dns")
+    require(all(str(IPv4Address(ip)) == ip for ip in vm.dns), "dns")
+    require(public_key(vm.ssh_key) == vm.ssh_key, "canonical SSH public key")
