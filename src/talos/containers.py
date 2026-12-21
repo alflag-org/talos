@@ -1,8 +1,11 @@
 """Stage a fresh unprivileged Fedora container without touching an existing guest."""
 
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 from .cloud import identity, label, number, validate_network
+from .errors import ConfigurationError
 from .guests import capacity, check, check_conflicts, cluster_guests, task
 from .proxmox import properties
 
@@ -14,9 +17,8 @@ class Container:
     node: str
     storage: str
     template_storage: str
-    release: int
-    build: str
-    sha512: str
+    archive: str
+    sha256: str
     cores: int
     memory_mib: int
     disk_gib: int
@@ -31,18 +33,14 @@ class Container:
         label(self.node, "node", r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
         label(self.storage, "storage")
         label(self.template_storage, "template storage")
-        number(self.release, 40, 999, "release")
-        label(self.build, "build", r"[0-9]{8}")
-        label(self.sha512, "sha512", r"[0-9a-f]{128}")
+        if not Path(self.archive).is_absolute():
+            raise ConfigurationError("expected absolute container archive path")
+        label(self.sha256, "sha256", r"[0-9a-f]{64}")
         number(self.cores, 1, 128, "cores")
         number(self.memory_mib, 512, 1048576, "memory_mib")
         number(self.disk_gib, 5, 65536, "disk_gib")
         number(self.vlan_id, 1, 4094, "vlan_id")
         validate_network(self)
-
-    @property
-    def template(self):
-        return f"fedora-{self.release}-default_{self.build}_amd64.tar.xz"
 
 
 def reserve(api, scope, ct):
@@ -97,7 +95,7 @@ def stage(run, api, scope, ct):
     root = f"/nodes/{ct.node}"
     storage = f"{root}/storage/{ct.template_storage}"
     # A cached file name alone does not prove the downloaded bytes matched the pin.
-    filename = f"{identity(ct)}.tar.xz"
+    filename = f"{identity(ct)}.tar.gz"
     volume = f"{ct.template_storage}:vztmpl/{filename}"
     path = f"{root}/lxc/{ct.vmid}"
     with run.step("placement.lxc"):
@@ -109,18 +107,22 @@ def stage(run, api, scope, ct):
             ),
             "staging archive already exists, inspect previous attempt",
         )
-    with run.step("image.download"):
+    with run.step("image.upload"), Path(ct.archive).open("rb") as stream:
+        check(
+            hashlib.file_digest(stream, "sha256").hexdigest() == ct.sha256,
+            "unexpected container archive",
+        )
+        stream.seek(0)
         run.write(
-            f"verify {ct.template}",
+            "upload verified Fedora rootfs",
             task,
             api,
             ct.node,
-            storage + "/download-url",
+            storage + "/upload",
             content="vztmpl",
-            filename=filename,
-            url=f"https://download.proxmox.com/images/system/{ct.template}",
-            checksum=ct.sha512,
-            **{"checksum-algorithm": "sha512", "verify-certificates": 1},
+            files={"filename": (filename, stream, "application/octet-stream")},
+            checksum=ct.sha256,
+            **{"checksum-algorithm": "sha256"},
         )
     with run.step("infra.lxc"):
         reserve(api, scope, ct)

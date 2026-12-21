@@ -1,5 +1,8 @@
 import base64
+import hashlib
 import json
+from email.parser import BytesParser
+from pathlib import Path
 from urllib.parse import parse_qs
 
 import httpx
@@ -90,7 +93,20 @@ class Cluster:
         if req.method == "GET":
             data = self.read(path, req.url.params)
         else:
-            form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+            if path.endswith("/upload"):
+                headers = (
+                    "Content-Type: " + req.headers["content-type"] + "\r\n\r\n"
+                ).encode()
+                parts = BytesParser().parsebytes(headers + req.content).get_payload()
+                form = {
+                    part.get_param(
+                        "name", header="content-disposition"
+                    ): part.get_payload()
+                    for part in parts
+                }
+                assert form["filename"] == "rootfs"
+            else:
+                form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
             if req.method == "DELETE":
                 form = dict(req.url.params)
             self.writes.append((req.method, path, form))
@@ -149,6 +165,8 @@ class Cluster:
         raise AssertionError(path)
 
     def write(self, path, data):
+        if path.endswith("/upload"):
+            return "UPID:node1:upload:"
         if path.endswith("/lxc"):
             vmid = int(data["vmid"])
             self.rows.append(
@@ -1249,7 +1267,9 @@ def test_invalid_configuration_stops_before_network(pve, environment, url, capsy
 
 
 @pytest.fixture
-def staging(pve):
+def staging(pve, tmp_path):
+    archive = tmp_path / "rootfs.tar.gz"
+    archive.write_bytes(b"rootfs")
     pve.vlan_aware = True
     pve.containers = (
         Container(
@@ -1258,9 +1278,8 @@ def staging(pve):
             node="node1",
             storage="fast",
             template_storage="local",
-            release=44,
-            build="20260713",
-            sha512="b" * 128,
+            archive=str(archive),
+            sha256=hashlib.sha256(b"rootfs").hexdigest(),
             vlan_id=120,
         ),
     )
@@ -1269,8 +1288,8 @@ def staging(pve):
 
 def test_stage_container_once_without_enrollment(staging):
     assert staging.run("stage", "resolver-next") == 0
-    download, create, start = staging.writes
-    assert download[2]["checksum"] == staging.containers[0].sha512
+    upload, create, start = staging.writes
+    assert upload[2]["checksum"] == staging.containers[0].sha256
     assert create[2]["unprivileged"] == "1"
     assert create[2]["onboot"] == create[2]["start"] == "0"
     assert create[2]["ssh-public-keys"] == KEY
@@ -1301,3 +1320,9 @@ def test_unexpected_privileged_container_stays_offline(staging, monkeypatch):
     assert staging.run("stage", "resolver-next") == 1
     assert len(staging.writes) == 2
     assert not staging.running
+
+
+def test_modified_rootfs_never_uploaded(staging):
+    Path(staging.containers[0].archive).write_bytes(b"changed")
+    assert staging.run("stage", "resolver-next") == 1
+    assert not staging.writes
