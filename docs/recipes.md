@@ -1,66 +1,55 @@
 # Host recipes
 
-[Provisioning](https://github.com/alflag-org/provisioning) renders the approved
-allocations and their operations into `/etc/talos/config.yml`. Each host belongs
-to exactly one provider. A Proxmox VM uses its template, cluster, node, VMID and
-SMBIOS UUID. A preinstalled machine uses a provider alias and a verified UUID.
-A host name selects a declaration. It never authorizes adoption of a guest.
+A site declares each host once as a `Host(machine, recipe)`. Give a
+`ProxmoxProvider` its templates and VM hosts. A `ManagedProvider` accepts
+only preinstalled machines with independently verified SMBIOS UUIDs.
 
-## Definition
+```python
+from talos import Host, Machine, ManagedProvider, Recipe, Route, VerifiedHost
 
-The following example is the `operations` field of a VM. In Provisioning,
-declare `talos_recipe` and let the controller derive `components` and `dns_zone`.
-Command names below refer to site-installed Atlas commands.
 
-```yaml
-operations:
-  components: [applications, monitoring]
-  on_create: serving
-  monitoring: host-monitor
-  lifecycle: host-allocation
-  services:
-    web:
-      type: haproxy
-      socket: /run/haproxy/admin.sock
-      backend: web
-      server: worker01
-      port: 8080
-      health_path: /health
-    queue:
-      type: atlas
-      command: queue-routing
+class Web(Recipe):
+    def configure(self, host: VerifiedHost) -> None:
+        configure_web(host.name, host.address, host.machine_id)
+
+    def verify(self, host: VerifiedHost) -> None:
+        check_web_endpoint(host.address)
+
+
+rack = ManagedProvider(
+    alias="rack",
+    hosts=(
+        Host(
+            Machine("worker01", "192.0.2.10", "92bd45a2-b69d-4a1f-8fc9-09eeafdd14f6"),
+            Web(services={"queue": Route("queue-routing")}, monitoring="host-monitor"),
+        ),
+    ),
+)
 ```
 
-| Field | Contract |
-| --- | --- |
-| `services` | Required mapping. Use `{}` only for a host with no members. Every operation uses the entire set. |
-| `on_create` | Defaults to `standby`. Select `serving` to admit the declared members on the first successful build. Requires at least one member. |
-| `components` | Ordered, unique subset of `applications`, `gameap-daemon`, `monitoring` and one of `dns-recursive` or `dns-authoritative`. Foundation always runs first. |
-| `dns_zone` | Absolute zone name for the direct SOA probe required by a DNS component. |
-| `monitoring` | Atlas command for registration and health checks. Required for the monitoring component. |
-| `lifecycle` | VM allocation and backup command. Required for deletion. |
+Implement the site functions in the calling application. Hooks are trusted Python
+and must raise on failure. Keep credentials and raw diagnostics out of exceptions.
+Bind configuration to the exact name, address and UUID. Talos calls `configure`
+once per running host build and `verify` after configuration and on explicit
+admission. Hooks run under the same lock as the lifecycle. A direct convergence
+command should take `exclusive(lock)` and use `running_uuid(infrastructure, name)`
+for a VM. Avoid recursively launching a command that takes the same lock.
 
-A managed machine has `uuid`, `address` and `operations`. Omit `lifecycle` for
-hardware. The controller validates the selected recipe and checks the required
-command names against the Atlas catalog before contacting a provider.
-Adapters own their credentials. A nonzero exit aborts the current operation.
-Never point an adapter back at Talos or Provisioning.
+Declare all members in `services`. Use `{}` for a host without service bindings.
+`Route` selects an Atlas command. A local HTTP member uses
+`HAProxyBinding(socket=..., backend=..., server=..., port=..., health_path=...)`.
+The default `on_create="standby"` requires explicit admission. Choosing
+`"serving"` requires at least one member. Optional `monitoring` and VM
+`lifecycle` commands are checked against the catalog before provider access.
+Adapters own their credentials and must never call the lifecycle recursively.
 
 ## Construction and retry
-
-The [Python recipes](../src/talos/recipes.py) use one named `run.step` per
-observable result. Keep step names stable and unique. Wrap each mutation in
-`run.write` with a callable and its arguments. Read current state, preserve
-unmanaged fields, verify the result and fail on conflicting or unknown state.
-Run records are diagnostic. No local progress database is needed.
 
 Only a matching offline clone carrying the initialization marker can resume
 disk and Cloud-Init setup. Keep routing members disabled and drained before
 first boot. Verify SSH host keys independently. A failed SSH verification
 leaves the VM available for inspection. Repeat `host-ctl create HOST` after
-establishing trust. Provisioning verifies the exact host, address, machine UUID,
-Fedora release and component assignment before applying the selected playbook.
-A DNS member must answer directly for its assigned zone.
+establishing trust. Site code verifies the guest platform and application assignments before convergence.
 
 For initial admission, the VM description carries the allocation fingerprint
 and a pending marker bound to the clone UUID. A failed build can resume this
@@ -84,7 +73,7 @@ field cannot be cloned or deleted by Talos. Other extra disks remain disallowed.
 Talos invokes `COMMAND ACTION TARGET HOST ADDRESS` with the full machine
 identity. Implement idempotent `register` and `unregister` for that machine only.
 The read-only `verify` action must fail unless the registration and telemetry
-are current. Creation runs registration and verification after Provisioning.
+are current. Creation runs registration and verification after site checks.
 Explicit admission also requires verification. Unregistration follows confirmed
 VM removal. The agent installation alone cannot establish registration.
 
@@ -148,23 +137,9 @@ Reject stale or conflicting evidence and refuse reuse until release completes.
 ## Image recipes
 
 An image name identifies one immutable Fedora Cloud x86_64 generation. Each
-provider declares its own placement in `cloud.templates`. A VM references the
-key in `cloud.vms.HOST.template`. The controller renders this example from
-[Provisioning](https://github.com/alflag-org/provisioning/blob/master/docs/fedora.md).
-
-```yaml
-cloud:
-  templates:
-    fedora-45-1-4:
-      release: 45
-      build: "1.4"
-      sha256: 50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
-      node: node1
-      storage: fast
-      import_storage: local
-      vmid: 9000
-  vms: {}
-```
+provider declares its own placement in `ProxmoxProvider.templates`. Reference
+that same `Template` from each `VM`. Pass `address` in CIDR form, `dns` as a
+tuple of IPv4 addresses and the operator key normalized with `public_key`.
 
 All placements of a name must agree on release, build and SHA-256. Give the
 next build a new name and a free VMID on each target cluster. Keep the old

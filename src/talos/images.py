@@ -5,7 +5,8 @@ import re
 from dataclasses import asdict
 from urllib.parse import quote
 
-from .cloud import VM, Template, allocations, identity
+from .cloud import identity
+from .config import ProxmoxProvider
 from .errors import AuthenticationError, ConfigurationError, OperationError
 from .guests import (
     capacity,
@@ -268,25 +269,20 @@ class ImageRecipe:
 
 
 def placements(settings, name):
-    generations = {}
+    found = False
     for provider in settings.providers.values():
-        if provider.kind != "proxmox" or not provider.cloud:
+        if not isinstance(provider, ProxmoxProvider):
             continue
-        targets = allocations(provider.cloud)
-        for image in targets.values():
-            if not isinstance(image, Template):
-                continue
-            generation = image.release, image.build, image.sha256
-            if generations.setdefault(image.name, generation) != generation:
-                raise ConfigurationError("one image name must identify one generation")
+        for image in provider.templates:
             if name is None or image.name == name:
+                found = True
                 consumers = sorted(
-                    v.name
-                    for v in targets.values()
-                    if isinstance(v, VM) and v.template == image
+                    host.machine.name
+                    for host in provider.hosts
+                    if host.machine.template == image
                 )
                 yield provider, image, consumers
-    if name is not None and name not in generations:
+    if name is not None and not found:
         raise ConfigurationError("unknown image")
 
 

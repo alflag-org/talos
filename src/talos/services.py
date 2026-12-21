@@ -76,14 +76,32 @@ class State:
     initial: bool | None = None
 
 
+@dataclass(frozen=True)
+class Route:
+    command: str
+
+    def bind(self, atlas, name, host):
+        return AtlasService(atlas, self.command, name, host)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HAProxyBinding:
+    socket: str
+    backend: str
+    server: str
+    port: int
+    health_path: str
+
+    def bind(self, atlas, name, host):
+        return HAProxy(self, host.address)
+
+
 class AtlasService:
     """Bridge to a trusted Atlas command implementing service-specific operations."""
 
-    def __init__(self, atlas, settings, service, host):
-        if set(settings) != {"type", "command"}:
-            raise ConfigurationError("invalid Atlas service binding")
+    def __init__(self, atlas, adapter, service, host):
         self.atlas = atlas
-        self.command = command(settings["command"])
+        self.command = command(adapter)
         self.args = (service, host.external_id, host.address)
 
     def state(self):
@@ -119,20 +137,11 @@ class HAProxy:
     """One pre-existing HAProxy server on a local Runtime API socket."""
 
     def __init__(self, settings, address):
-        if set(settings) != {
-            "type",
-            "socket",
-            "backend",
-            "server",
-            "port",
-            "health_path",
-        }:
-            raise ConfigurationError("invalid HAProxy service binding")
-        self.path = settings["socket"]
-        self.backend = identifier(settings["backend"])
-        self.server = identifier(settings["server"])
-        port = settings["port"]
-        health = settings["health_path"]
+        self.path = settings.socket
+        self.backend = identifier(settings.backend)
+        self.server = identifier(settings.server)
+        port = settings.port
+        health = settings.health_path
         if (
             not isinstance(self.path, str)
             or not Path(self.path).is_absolute()
@@ -196,57 +205,3 @@ class HAProxy:
             f"set server {self.backend}/{self.server} state {mode}"
         ).strip():
             raise OperationError("HAProxy rejected the change")
-
-
-def bindings(atlas, host):
-    settings = host.operations.get("services")
-    if not isinstance(settings, dict):
-        raise ConfigurationError("invalid service bindings")
-    services = {}
-    for name, spec in settings.items():
-        identifier(name)
-        if not isinstance(spec, dict):
-            raise ConfigurationError("invalid service settings")
-        match spec.get("type"):
-            case "atlas":
-                services[name] = AtlasService(atlas, spec, name, host)
-            case "haproxy":
-                services[name] = HAProxy(spec, host.address)
-            case _:
-                raise ConfigurationError("unsupported service provider")
-    return services
-
-
-def validate_zone(value):
-    if (
-        not isinstance(value, str)
-        or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+", value)
-        or len(value) > 254
-    ):
-        raise ConfigurationError("expected an absolute DNS probe zone")
-
-
-def probe_dns(address, zone, *, recursive):
-    """Query this member directly. A successful UDP exchange can carry SERVFAIL."""
-    import dns.exception
-    import dns.flags
-    import dns.message
-    import dns.query
-    import dns.rcode
-    import dns.rdatatype
-
-    query = dns.message.make_query(zone, "SOA", flags=dns.flags.RD if recursive else 0)
-    try:
-        reply, _ = dns.query.udp_with_fallback(query, address, timeout=5)
-    except (OSError, dns.exception.DNSException):
-        raise OperationError("DNS member query failed") from None
-    required = dns.flags.RA if recursive else dns.flags.AA
-    if (
-        reply.rcode() != dns.rcode.NOERROR
-        or not reply.flags & required
-        or not any(
-            rr.name == query.question[0].name and rr.rdtype == dns.rdatatype.SOA
-            for rr in reply.answer
-        )
-    ):
-        raise OperationError("DNS member did not return the required SOA answer")

@@ -3,16 +3,22 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from talos import cli, targets
+from talos import Infrastructure, cli, targets
 
 
 @pytest.fixture
 def environment(tmp_path, monkeypatch):
     state = SimpleNamespace(
-        path=tmp_path / "config.yml", provider=SimpleNamespace(), requests=[]
+        path=tmp_path / "operation.lock", provider=SimpleNamespace(), requests=[]
     )
-    monkeypatch.setattr(cli, "CONFIG_PATH", state.path)
-    monkeypatch.setattr(cli, "load_provider", lambda: state.provider)
+
+    def build():
+        return Infrastructure(
+            state.providers(), atlas="/bin/atlas", secrets=state.provider.get_many
+        )
+
+    state.build = build
+    state.provider.get_many = lambda names: pytest.fail("unexpected secret request")
     monkeypatch.setattr(targets, "require_commands", lambda atlas, names: None)
 
     def handler(request):

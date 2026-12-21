@@ -4,11 +4,21 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
-import yaml
-from atlas_core.secrets import SecretResolutionError
 
-from talos import cli, guests, lifecycle, recipes
-from talos.cloud import allocations
+from talos import (
+    VM,
+    Host,
+    ProxmoxProvider,
+    Recipe,
+    Route,
+    Template,
+    VerifiedHost,
+    cli,
+    guests,
+    lifecycle,
+    recipes,
+    running_uuid,
+)
 from talos.errors import OperationError
 from talos.images import import_id
 
@@ -26,34 +36,31 @@ INCARNATION = "demo/node1/110/" + UUID
 
 class Cluster:
     def __init__(self):
-        self.cloud = {
-            "templates": {
-                "fc45": {
-                    "node": "node1",
-                    "storage": "fast",
-                    "import_storage": "local",
-                    "vmid": 9000,
-                    "release": 45,
-                    "build": "1.4",
-                    "sha256": "a" * 64,
-                }
-            },
-            "vms": {
-                "worker": {
-                    "template": "fc45",
-                    "operations": {"services": {}},
-                    "vmid": 110,
-                    "cores": 2,
-                    "memory_mib": 2048,
-                    "disk_gib": 16,
-                    "bridge": "vnet1",
-                    "address": "192.0.2.10/24",
-                    "gateway": "192.0.2.1",
-                    "dns": ["192.0.2.2"],
-                    "ssh_key": KEY,
-                }
-            },
+        self.images = {
+            "fc45": dict(
+                node="node1",
+                storage="fast",
+                import_storage="local",
+                vmid=9000,
+                release=45,
+                build="1.4",
+                sha256="a" * 64,
+            )
         }
+        self.vms = {
+            "worker": dict(
+                vmid=110,
+                cores=2,
+                memory_mib=2048,
+                disk_gib=16,
+                bridge="vnet1",
+                address="192.0.2.10/24",
+                gateway="192.0.2.1",
+                dns=("192.0.2.2",),
+                ssh_key=KEY,
+            )
+        }
+        self.policy = {"services": {}}
         self.rows = [
             {"type": "node", "node": "node1", "status": "online", "private": "hidden"}
         ]
@@ -204,27 +211,50 @@ class Cluster:
 @pytest.fixture
 def pve(environment, monkeypatch):
     cluster = Cluster()
-    environment.config = {
-        "providers": {
-            "proxmox": {
-                "type": "proxmox",
-                "url": "https://pve.example.internal:8006",
-                "cluster": "demo",
-                "tls_server_name": "pve.example.org",
-                "cloud": cluster.cloud,
-            }
-        }
-    }
+
+    class Site(Recipe):
+        def configure(self, host):
+            cluster.delegated.append(("configure", host))
+
+    cluster.recipe = Site
+    cluster.scope = "demo"
+    cluster.extra = []
+
+    def providers():
+        images = tuple(Template(name, **spec) for name, spec in cluster.images.items())
+        hosts = tuple(
+            Host(
+                VM(name=name, template=images[0], **spec),
+                cluster.recipe(**cluster.policy),
+            )
+            for name, spec in cluster.vms.items()
+        )
+        return [
+            ProxmoxProvider(
+                alias="proxmox",
+                url="https://pve.example.internal:8006",
+                tls_server_name="pve.example.org",
+                cluster=cluster.scope,
+                templates=images,
+                hosts=hosts,
+            ),
+            *cluster.extra,
+        ]
+
+    environment.providers = providers
 
     def resolve(names):
         cluster.secrets.append(names)
         return dict(zip(names, ("token-id", "token-secret"), strict=True))
 
     def run(command, *args):
-        environment.path.write_text(yaml.safe_dump(environment.config))
         if command == "image-ctl":
-            return cli.main(command, list(args))
-        return cli.main("host-ctl", [command, *args])
+            return cli.image_cli(
+                environment.build, lock=environment.path, argv=list(args)
+            )
+        return cli.host_cli(
+            environment.build, lock=environment.path, argv=[command, *args]
+        )
 
     cluster.delegated = []
 
@@ -246,14 +276,20 @@ def test_image_status_uses_only_audit_credentials(pve, capsys):
     assert pve.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
 
 
-def test_prepare_daemon_delegates_after_foundation_without_admission(pve):
-    pve.cloud["vms"]["worker"]["operations"]["components"] = ["gameap-daemon"]
+def test_site_receives_verified_machine_and_manual_audit_uses_read_only_role(
+    pve, environment
+):
     assert pve.run("create", "worker") == 0
-    assert [step[2] for step in pve.delegated] == ["foundation", "gameap-daemon"]
+    assert pve.delegated == [("configure", VerifiedHost("worker", "192.0.2.10", UUID))]
+    assert running_uuid(environment.build(), "worker") == UUID
+    assert pve.secrets[-1] == cli.token_names("proxmox", "api")
+    pve.running = False
+    with pytest.raises(OperationError):
+        running_uuid(environment.build(), "worker")
 
 
 def test_external_disk_is_observed_only_after_explicit_attachment(pve):
-    vm = pve.cloud["vms"]["worker"]
+    vm = pve.vms["worker"]
     assert pve.run("create", "worker") == 0
     writes = list(pve.writes)
     config = pve.configs[110]
@@ -261,7 +297,7 @@ def test_external_disk_is_observed_only_after_explicit_attachment(pve):
     assert pve.run("create", "worker") == 1
     vm["external_scsi1"] = "fast:vm-110-disk-1"
     assert pve.run("create", "worker") == 0
-    vm["operations"]["lifecycle"] = "allocation"
+    pve.policy["lifecycle"] = "allocation"
     assert pve.run("delete", "worker") == 2
     config["scsi1"] = "fast:vm-110-disk-2,size=100G"
     assert pve.run("create", "worker") == 1
@@ -271,7 +307,7 @@ def test_external_disk_is_observed_only_after_explicit_attachment(pve):
 
 
 def test_external_disk_is_never_created_or_adopted_on_a_new_clone(pve):
-    pve.cloud["vms"]["worker"]["external_scsi1"] = "fast:vm-110-disk-1"
+    pve.vms["worker"]["external_scsi1"] = "fast:vm-110-disk-1"
     assert pve.run("create", "worker") == 1
     assert not pve.writes
 
@@ -313,25 +349,24 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
         ("vmid", 9000),
         ("cores", True),
         ("disk_gib", -1),
-        ("external_scsi1", None),
+        ("external_scsi1", ""),
         ("external_scsi1", "fast:vm-110-disk-1,size=100G"),
         ("address", "192.0.2.0/24"),
         ("gateway", "192.0.3.1"),
         ("ssh_key", KEY + "\n" + KEY),
         ("ssh_key", "private"),
         ("bridge", "br0,tag=10"),
-        ("unexpected", 1),
-        ("template", "unknown"),
+        ("dns", ("invalid",)),
     ],
 )
 def test_invalid_input_stops_before_secrets_and_io(pve, field, value):
-    pve.cloud["vms"]["worker"][field] = value
+    pve.vms["worker"][field] = value
     assert pve.run("create", "worker") == 2
     assert not pve.secrets and not pve.requests
 
 
 def test_duplicate_allocation_address(pve):
-    pve.cloud["vms"]["worker2"] = {**pve.cloud["vms"]["worker"], "vmid": 111}
+    pve.vms["worker2"] = {**pve.vms["worker"], "vmid": 111}
     assert pve.run("create", "worker") == 2
     assert not pve.requests
 
@@ -349,7 +384,7 @@ def test_conflict_blocks_template_creation(pve, cause):
     elif cause == "import":
         pve.imports = [
             {
-                "volid": import_id(allocations(pve.cloud)["fc45"]),
+                "volid": import_id(Template("fc45", **pve.images["fc45"])),
                 "size": 12,
                 "ctime": 10,
             }
@@ -382,7 +417,7 @@ def test_clone_refuses_unsafe_source_or_target(pve, cause):
     elif cause == "shrink":
         pve.configs[9000]["scsi0"] = "fast:disk,size=20G"
     elif cause == "network":
-        pve.cloud["vms"]["worker"]["bridge"] = "absent"
+        pve.vms["worker"]["bridge"] = "absent"
     else:
         pve.configs[9000]["cicustom"] = "local:snippets/override"
     assert pve.run("create", "worker") == 1
@@ -497,7 +532,6 @@ def test_delete_requires_independent_evidence(pve):
 def allocated(pve):
     assert pve.run("image-ctl", "create", "fc45") == 0
     assert pve.run("create", "worker") == 0
-    pve.policy = pve.cloud["vms"]["worker"]["operations"]
     pve.writes.clear()
     return pve
 
@@ -525,7 +559,7 @@ def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
 
 def test_shutdown_requires_explicit_membership_and_rechecks_power(allocated):
     pve = allocated
-    del pve.policy["services"]
+    pve.policy["services"] = None
     assert pve.run("stop", "worker") == 2
     pve.policy["services"] = {}
     for name in ("stop", "stop", "start", "start"):
@@ -537,39 +571,29 @@ def test_create_delegates_verified_host_and_aborts_before_monitoring(
     allocated, monkeypatch
 ):
     pve = allocated
-    pve.policy["components"] = ["dns-recursive", "monitoring"]
-    pve.policy["dns_zone"] = "example.test."
     pve.policy["monitoring"] = "monitor"
     calls = []
 
-    def invoke(atlas, command, *args, timeout):
-        assert command == "provision" and args[2:] == (
-            "--limit",
-            "worker",
-            "--address",
-            "192.0.2.10",
-            "--machine-id",
-            UUID,
-        )
-        calls.append(args[1])
-        if args[1] == "dns-recursive":
+    class Reject(pve.recipe):
+        def verify(self, host):
+            calls.append(host)
             raise OperationError("failed")
 
-    monkeypatch.setattr(recipes, "invoke", invoke)
+    pve.recipe = Reject
+    pve.delegated.clear()
     assert pve.run("create", "worker") == 1
-    assert calls == ["foundation", "dns-recursive"]
+    assert calls == [VerifiedHost("worker", "192.0.2.10", UUID)]
+    assert pve.delegated == [("configure", calls[0])]
     pve.running = False
     assert pve.run("create", "worker") == 1
-    assert len(calls) == 2 and not pve.writes
+    assert len(calls) == 1 and not pve.writes
 
 
 def test_all_services_must_be_drained(allocated, monkeypatch):
     from talos.services import AtlasService, State
 
     pve = allocated
-    pve.policy["services"] = {
-        name: {"type": "atlas", "command": "traffic"} for name in ("blue", "green")
-    }
+    pve.policy["services"] = {name: Route("traffic") for name in ("blue", "green")}
     for busy in [State(True, False, True), State(False, False, True)]:
         monkeypatch.setattr(
             AtlasService,
@@ -717,14 +741,10 @@ def test_missing_guest_cannot_release_unverified_slot(lifecycle_policy):
 def web(pve, monkeypatch):
     from talos import services
 
-    pve.policy = pve.cloud["vms"]["worker"]["operations"]
     pve.policy.update(
         on_create="serving",
-        components=["applications", "monitoring"],
         monitoring="watch",
-        services={
-            name: {"type": "atlas", "command": "traffic"} for name in ("api", "web")
-        },
+        services={name: Route("traffic") for name in ("api", "web")},
     )
     pve.active = set()
     pve.unhealthy = set()
@@ -760,11 +780,7 @@ def test_create_prepares_image_and_preserves_intentional_out(web):
         "proxmox.vm_token_id",
         "proxmox.template_token_id",
     ]
-    assert [args[2] for args in web.delegated if args[0] == "provision"] == [
-        "foundation",
-        "applications",
-        "monitoring",
-    ]
+    assert web.delegated[0] == ("configure", VerifiedHost("worker", "192.0.2.10", UUID))
     assert web.active == {"api", "web"}
     assert web.run("create", "worker") == 0
     assert web.run("stop", "worker") == 1
@@ -834,12 +850,12 @@ def test_preflight_reports_missing_commands_before_mutation(pve, monkeypatch, ca
 
     from talos import services, targets
 
-    ops = pve.cloud["vms"]["worker"]["operations"]
+    ops = pve.policy
     ops.update(
         on_create="serving",
         monitoring="observer",
         lifecycle="allocation",
-        services={"web": {"type": "atlas", "command": "web-routing"}},
+        services={"web": Route("web-routing")},
     )
 
     def catalog(argv, **kwargs):
@@ -891,8 +907,8 @@ def test_wrong_incarnation_cannot_reuse_pending_admission(web):
 
 def test_generations_coexist_and_only_unused_placement_is_removed(pve, capsys):
     assert pve.run("image-ctl", "create", "fc45") == 0
-    pve.cloud["templates"]["new"] = {
-        **pve.cloud["templates"]["fc45"],
+    pve.images["new"] = {
+        **pve.images["fc45"],
         "vmid": 9001,
         "build": "1.5",
         "sha256": "b" * 64,
@@ -920,7 +936,7 @@ def test_generations_coexist_and_only_unused_placement_is_removed(pve, capsys):
 
 @pytest.fixture
 def unused(pve):
-    pve.cloud["vms"].clear()
+    pve.vms.clear()
     assert pve.run("image-ctl", "create", "fc45") == 0
     pve.writes.clear()
     return pve
@@ -1042,19 +1058,22 @@ def test_delete_rechecks_template_after_import_cleanup_and_converges(
 
 
 def test_image_generation_must_agree_before_any_api_operation(pve, environment):
-    other = {**pve.cloud["templates"]["fc45"], "build": "1.5"}
-    environment.config["providers"]["second"] = {
-        "type": "proxmox",
-        "url": "https://other.example",
-        "cluster": "other",
-        "cloud": {"templates": {"fc45": other}, "vms": {}},
-    }
+    other = {**pve.images["fc45"], "build": "1.5"}
+    pve.extra.append(
+        ProxmoxProvider(
+            alias="second",
+            url="https://other.example",
+            cluster="other",
+            templates=(Template("fc45", **other),),
+        )
+    )
     assert pve.run("image-ctl", "create", "fc45") == 2
     assert not pve.secrets and not pve.requests
 
 
 def test_no_images_is_a_valid_read_only_configuration(pve, capsys):
-    pve.cloud.update(templates={}, vms={})
+    pve.images.clear()
+    pve.vms.clear()
     assert pve.run("image-ctl", "status") == 0
     assert json.loads(capsys.readouterr().out) == []
     assert pve.run("image-ctl", "create", "missing") == 2
@@ -1065,14 +1084,16 @@ def test_image_placements_preflight_together_and_protect_all_references(
     pve, environment
 ):
     other = Cluster()
-    pve.cloud["vms"].clear()
-    other.cloud["vms"].clear()
-    environment.config["providers"]["west"] = {
-        **environment.config["providers"]["proxmox"],
-        "cluster": "west-cluster",
-        "url": "https://west.example",
-        "cloud": other.cloud,
-    }
+    pve.vms.clear()
+    pve.extra.append(
+        ProxmoxProvider(
+            alias="west",
+            tls_server_name="pve.example.org",
+            url="https://west.example",
+            cluster="west-cluster",
+            templates=(Template("fc45", **other.images["fc45"]),),
+        )
+    )
 
     def route(request):
         if request.url.host != "west.example":
@@ -1102,7 +1123,7 @@ def test_image_placements_preflight_together_and_protect_all_references(
 
 
 def test_orphaned_import_is_visible_and_never_adopted(pve, capsys):
-    pve.cloud["vms"].clear()
+    pve.vms.clear()
     pve.exitstatus = "failure"
     assert pve.run("image-ctl", "create", "fc45") == 1
     capsys.readouterr()
@@ -1113,7 +1134,7 @@ def test_orphaned_import_is_visible_and_never_adopted(pve, capsys):
 
 
 def test_image_drift_is_reported_without_replacing_the_old_generation(unused, capsys):
-    unused.cloud["templates"]["fc45"]["build"] = "1.6"
+    unused.images["fc45"]["build"] = "1.6"
     capsys.readouterr()
     assert unused.run("image-ctl", "status") == 1
     assert json.loads(capsys.readouterr().out)[0]["state"] == "conflict"
@@ -1150,7 +1171,7 @@ def test_provider_errors_stop_before_mutation_and_hide_response(
 
 def test_secret_resolution_failure_stops_before_network(pve, environment, capsys):
     def fail(names):
-        raise SecretResolutionError("token-secret")
+        raise RuntimeError("token-secret")
 
     environment.provider.get_many = fail
     assert pve.run("image-ctl", "create", "fc45") == 2
@@ -1172,22 +1193,17 @@ def test_incomplete_audit_visibility_cannot_authorize_writes(pve, monkeypatch):
 
 
 def test_wrong_cluster_stops_host_and_image_actions(pve, environment):
-    environment.config["providers"]["proxmox"]["cluster"] = "another"
+    pve.scope = "another"
     assert pve.run("create", "worker") == 1
     assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes
 
 
 @pytest.mark.parametrize(
-    "contents",
-    [
-        "providers: {}\nproviders: {}",
-        "providers: {lab: {type: proxmox, cluster: demo, url: 'https://user:secret@example.org'}}",
-        "providers: {lab: {type: managed, machines: {}}}\nunexpected: {}",
-    ],
+    "url", ["http://host", "https://user:secret@example.org", "https://host:0"]
 )
-def test_invalid_configuration_stops_before_network(environment, contents, capsys):
-    environment.path.write_text(contents)
-    assert cli.main("image-ctl", ["status"]) == 2
-    assert not environment.requests
+def test_invalid_configuration_stops_before_network(pve, environment, url, capsys):
+    pve.extra.append(ProxmoxProvider(alias="other", cluster="other", url=url))
+    assert pve.run("image-ctl", "status") == 2
+    assert not environment.requests and not pve.secrets
     assert "secret" not in capsys.readouterr().err

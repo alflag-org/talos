@@ -3,7 +3,8 @@
 from .guests import Guest, check
 from .images import ImageRecipe
 from .lifecycle import Lifecycle
-from .services import invoke, probe_dns
+from .services import invoke
+from .targets import VerifiedHost
 
 
 def serving(service):
@@ -20,17 +21,16 @@ def drained(service):
 
 
 class HostRecipe:
-    def __init__(self, run, config, host, services, api):
+    def __init__(self, run, config, host, services, api, atlas):
         self.run = run
         self.config = config
         self.host = host
-        self.ops = host.operations
+        self.recipe = host.recipe
+        self.atlas = atlas
         self.services = services
         self.api = api
         self.guest = None
-        self.lifecycle = (
-            Lifecycle(config.atlas, host) if "lifecycle" in self.ops else None
-        )
+        self.lifecycle = Lifecycle(atlas, host) if self.recipe.lifecycle else None
 
     def execute(self, action):
         role, operation = ACTIONS[action]
@@ -47,39 +47,24 @@ class HostRecipe:
         check(not running or state == "running", "guest is stopped, use host-ctl start")
         return identity
 
+    def verified_host(self, identity):
+        return VerifiedHost(
+            self.host.name, self.host.address, identity.rsplit("/", 1)[1]
+        )
+
     def configure(self, identity):
-        uid = identity.rsplit("/", 1)[1]
-        for component in ("foundation", *self.ops.get("components", [])):
-            with self.run.step(f"provision.{component}"):
-                self.run.write(
-                    f"delegate {component} to Provisioning",
-                    invoke,
-                    self.config.atlas,
-                    "provision",
-                    "--component",
-                    component,
-                    "--limit",
-                    self.host.name,
-                    "--address",
-                    self.host.address,
-                    "--machine-id",
-                    uid,
-                    timeout=3600,
-                )
-            if component.startswith("dns-"):
-                with self.run.step("application.answer"):
-                    probe_dns(
-                        self.host.address,
-                        self.ops["dns_zone"],
-                        recursive=component == "dns-recursive",
-                    )
+        target = self.verified_host(identity)
+        with self.run.step("host.configure"):
+            self.run.write("configure verified machine", self.recipe.configure, target)
+        with self.run.step("application.verify"):
+            self.recipe.verify(target)
 
     def monitoring(self, action, identity):
-        if "monitoring" not in self.ops:
+        if not self.recipe.monitoring:
             return
         args = (
-            self.config.atlas,
-            self.ops["monitoring"],
+            self.atlas,
+            self.recipe.monitoring,
             action,
             identity,
             self.host.name,
@@ -103,7 +88,7 @@ class HostRecipe:
                 )
 
     def create(self):
-        auto = self.ops.get("on_create") == "serving"
+        auto = self.recipe.on_create == "serving"
         if self.guest:
             self.guest.ensure(
                 self.run,
@@ -186,6 +171,8 @@ class HostRecipe:
                 self.guest.current(identity)[0]
             ):
                 self.api("vm")
+        with self.run.step("application.verify"):
+            self.recipe.verify(self.verified_host(identity))
         self.monitoring("verify", identity)
         self.admit(identity)
 
