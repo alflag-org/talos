@@ -111,15 +111,19 @@ def validate_vm(vm, templates):
     number(vm.cores, 1, 128, "cores")
     number(vm.memory_mib, 1024, 1048576, "memory_mib")
     number(vm.disk_gib, 5, 65536, "disk_gib")
-    label(vm.bridge, "bridge", r"[A-Za-z][A-Za-z0-9_-]{0,14}")
-    if vm.vlan_id is not None:
-        number(vm.vlan_id, 1, 4094, "vlan_id")
+    validate_network(vm)
     if vm.external_scsi1 is not None:
         label(
             vm.external_scsi1,
             "external_scsi1",
             r"[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_./-]+",
         )
+
+
+def validate_network(vm):
+    label(vm.bridge, "bridge", r"[A-Za-z][A-Za-z0-9_-]{0,14}")
+    if vm.vlan_id is not None:
+        number(vm.vlan_id, 1, 4094, "vlan_id")
     address = IPv4Interface(vm.address)
     gateway = IPv4Address(vm.gateway)
     network = address.network

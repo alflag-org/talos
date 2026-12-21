@@ -6,7 +6,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 from functools import cache
 
-from . import images
+from . import containers, images
 from .errors import AuthenticationError, ConfigurationError, OperationError
 from .guests import Guest, machine_id
 from .http import client
@@ -59,7 +59,7 @@ def token_names(provider):
 def arguments(command, argv):
     parser = argparse.ArgumentParser(prog=command, allow_abbrev=False)
     if command == "host-ctl":
-        parser.add_argument("action", choices=ACTIONS)
+        parser.add_argument("action", choices=(*ACTIONS, "stage"))
         parser.add_argument("host", metavar="HOST")
     elif command == "image-ctl":
         parser.set_defaults(name=None)
@@ -100,6 +100,12 @@ def dispatch(command, args, settings, stack, values, emit):
         return connect(stack, settings, settings.providers[provider], values)
 
     if command == "host-ctl":
+        if args.action == "stage":
+            if args.host not in settings.containers:
+                raise ConfigurationError("expected a staging container")
+            config, ct = settings.containers[args.host]
+            containers.stage(Run(emit=emit), api(config.alias), config.scope, ct)
+            return
         config, host = settings.host(args.host)
         services = resolve(settings.atlas, host, args.action)
         emit(

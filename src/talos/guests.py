@@ -22,10 +22,11 @@ def check(condition, message):
         raise OperationError(message)
 
 
-def task(api, node, path, method="POST", **data):
-    upid = api.call(
-        method, path, **({"params": data} if method == "DELETE" else {"data": data})
-    )
+def task(api, node, path, method="POST", *, files=None, **data):
+    options = {"params": data} if method == "DELETE" else {"data": data}
+    if files:
+        options["files"] = files
+    upid = api.call(method, path, **options)
     check(
         isinstance(upid, str) and upid.startswith(f"UPID:{node}:"),
         "invalid task response, inspect Proxmox before retrying",
@@ -66,7 +67,7 @@ def match(guests, target, node):
 
 def check_conflicts(api, guests, target, volumes=()):
     consumers = set()
-    address = target.address.split("/")[0] if isinstance(target, VM) else None
+    address = getattr(target, "address", "").split("/")[0]
     for row in guests:
         kind, vmid = row["type"], positive(row["vmid"])
         if vmid == target.vmid:

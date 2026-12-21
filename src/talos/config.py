@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from .cloud import Template, label, number, require, validate_template, validate_vm
+from .containers import Container
 from .errors import ConfigurationError
 from .targets import Host, Machine, Target, validate_recipe
 
@@ -18,6 +19,7 @@ class ProxmoxProvider:
     url: str
     tls_server_name: str | None = None
     templates: tuple[Template, ...] = ()
+    containers: tuple[Container, ...] = ()
     hosts: tuple[Host, ...] = ()
 
     @property
@@ -79,7 +81,16 @@ def _validate_provider(provider):
     require(isinstance(provider.templates, tuple), "templates")
     for image in provider.templates:
         validate_template(image)
-    resources = (*provider.templates, *(h.machine for h in provider.hosts))
+    require(
+        isinstance(provider.containers, tuple)
+        and all(isinstance(c, Container) for c in provider.containers),
+        "containers",
+    )
+    resources = (
+        *provider.containers,
+        *provider.templates,
+        *(h.machine for h in provider.hosts),
+    )
     for item in resources:
         label(item.name, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
         number(item.vmid, 100, 999999999, "vmid")
@@ -93,6 +104,7 @@ class Infrastructure:
     def __init__(self, providers, *, atlas, secrets):
         self.providers = {}
         self._hosts = {}
+        self.containers = {}
         self.atlas = str(atlas)
         self.secrets = secrets
         require(Path(self.atlas).is_absolute(), "Atlas executable")
@@ -113,6 +125,15 @@ class Infrastructure:
                 "duplicate provider or scope",
             )
             if isinstance(provider, ProxmoxProvider):
+                for ct in provider.containers:
+                    ip = ct.address.split("/")[0]
+                    require(
+                        ct.name not in self.containers and ct.name not in self._hosts,
+                        "duplicate host",
+                    )
+                    require(ip not in addresses, "duplicate address")
+                    addresses.add(ip)
+                    self.containers[ct.name] = provider, ct
                 for image in provider.templates:
                     generation = image.release, image.build, image.sha256
                     require(
@@ -125,7 +146,10 @@ class Infrastructure:
             for host in provider.hosts:
                 machine = host.machine
                 name = label(machine.name, "host", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-                require(name not in self._hosts, "duplicate host")
+                require(
+                    name not in self._hosts and name not in self.containers,
+                    "duplicate host",
+                )
                 if isinstance(provider, ManagedProvider):
                     require(isinstance(machine, Machine), "physical machine")
                     uid = UUID(machine.uuid)
