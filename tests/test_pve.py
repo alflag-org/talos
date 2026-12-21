@@ -7,6 +7,7 @@ import pytest
 
 from talos import (
     VM,
+    Container,
     Host,
     ProxmoxProvider,
     Recipe,
@@ -36,6 +37,7 @@ INCARNATION = "demo/node1/110/" + UUID
 
 class Cluster:
     def __init__(self):
+        self.containers = ()
         self.images = {
             "fc45": dict(
                 node="node1",
@@ -112,13 +114,13 @@ class Cluster:
                 {
                     "storage": "fast",
                     "active": 1,
-                    "content": "images",
+                    "content": "images,rootdir",
                     "avail": self.available,
                 },
                 {
                     "storage": "local",
                     "active": 1,
-                    "content": "import",
+                    "content": "import,vztmpl",
                     "avail": self.available,
                 },
             ]
@@ -147,7 +149,20 @@ class Cluster:
         raise AssertionError(path)
 
     def write(self, path, data):
-        if path.endswith("/download-url"):
+        if path.endswith("/lxc"):
+            vmid = int(data["vmid"])
+            self.rows.append(
+                dict(type="lxc", node="node1", vmid=vmid, name=data["hostname"])
+            )
+            self.configs[vmid] = dict(
+                data,
+                cores=int(data["cores"]),
+                memory=int(data["memory"]),
+                unprivileged=int(data["unprivileged"]),
+                rootfs=f"fast:vm-{vmid}-disk-0,size=16G",
+                net0=data["net0"] + ",hwaddr=AA:BB:CC:DD:EE:FF",
+            )
+        elif path.endswith("/download-url"):
             self.imports.append(
                 {
                     "volid": "local:import/" + data["filename"],
@@ -244,6 +259,7 @@ def pve(environment, monkeypatch):
                 cluster=cluster.scope,
                 templates=images,
                 hosts=hosts,
+                containers=cluster.containers,
             ),
             *cluster.extra,
         ]
@@ -1230,3 +1246,58 @@ def test_invalid_configuration_stops_before_network(pve, environment, url, capsy
     assert pve.run("image-ctl", "status") == 2
     assert not environment.requests and not pve.secrets
     assert "secret" not in capsys.readouterr().err
+
+
+@pytest.fixture
+def staging(pve):
+    pve.vlan_aware = True
+    pve.containers = (
+        Container(
+            **pve.vms.pop("worker"),
+            name="resolver-next",
+            node="node1",
+            storage="fast",
+            template_storage="local",
+            release=44,
+            build="20260713",
+            sha512="b" * 128,
+            vlan_id=120,
+        ),
+    )
+    return pve
+
+
+def test_stage_container_once_without_enrollment(staging):
+    assert staging.run("stage", "resolver-next") == 0
+    download, create, start = staging.writes
+    assert download[2]["checksum"] == staging.containers[0].sha512
+    assert create[2]["unprivileged"] == "1"
+    assert create[2]["onboot"] == create[2]["start"] == "0"
+    assert create[2]["ssh-public-keys"] == KEY
+    assert start[1].endswith("/lxc/110/status/start")
+    assert staging.run("stage", "resolver-next") == 1
+    assert staging.run("delete", "resolver-next") == 2
+    assert len(staging.writes) == 3
+    assert not staging.delegated
+
+
+def test_stage_checks_address_before_downloading(staging):
+    staging.rows.append(dict(type="qemu", node="node1", name="other", vmid=101))
+    staging.configs[101] = {"ipconfig0": "ip=" + staging.containers[0].address}
+    assert staging.run("stage", "resolver-next") == 1
+    assert not staging.writes
+
+
+def test_unexpected_privileged_container_stays_offline(staging, monkeypatch):
+    write = staging.write
+
+    def change(path, data):
+        result = write(path, data)
+        if path.endswith("/lxc"):
+            staging.configs[110]["unprivileged"] = 0
+        return result
+
+    monkeypatch.setattr(staging, "write", change)
+    assert staging.run("stage", "resolver-next") == 1
+    assert len(staging.writes) == 2
+    assert not staging.running

@@ -66,7 +66,7 @@ def match(guests, target, node):
 
 def check_conflicts(api, guests, target, volumes=()):
     consumers = set()
-    address = target.address.split("/")[0] if isinstance(target, VM) else None
+    address = getattr(target, "address", "").split("/")[0]
     for row in guests:
         kind, vmid = row["type"], positive(row["vmid"])
         if vmid == target.vmid:
