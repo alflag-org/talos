@@ -185,7 +185,8 @@ def verify(api, target, image, *, creating=False):
             and size == target.disk_gib * 1024
             and "virtio" in nic
             and nic.get("bridge") == target.bridge
-            and not set(nic).intersection({"tag", "trunks", "link_down"})
+            and nic.get("tag") == (str(target.vlan_id) if target.vlan_id else None)
+            and not set(nic).intersection({"trunks", "link_down"})
             and properties(config.get("ipconfig0"))
             == {"ip": target.address, "gw": target.gateway}
             and config.get("nameserver", "").split() == list(target.dns)
@@ -251,12 +252,15 @@ def clone(run, api, scope, vm, root, resume, enroll):
         check(
             boot_disk_mib(config) == vm.disk_gib * 1024, "unexpected cloned disk size"
         )
+    nic = f"virtio,bridge={vm.bridge}"
+    if vm.vlan_id is not None:
+        nic += f",tag={vm.vlan_id}"
     data = {
         "digest": config["digest"],
         "description": enrolling(vm, config) if enroll else identity(vm),
         "cores": vm.cores,
         "memory": vm.memory_mib,
-        "net0": f"virtio,bridge={vm.bridge}",
+        "net0": nic,
         "ipconfig0": f"ip={vm.address},gw={vm.gateway}",
         "nameserver": " ".join(vm.dns),
         "ciuser": "ops",
@@ -357,10 +361,12 @@ class Guest:
             networks = api.get(root + "/network", type="any_bridge")
             check(
                 any(
-                    n["iface"] == vm.bridge and n.get("active") in (1, "1")
+                    n["iface"] == vm.bridge
+                    and n.get("active") in (1, "1")
+                    and (vm.vlan_id is None or n.get("bridge_vlan_aware") in (1, "1"))
                     for n in networks
                 ),
-                "active bridge or VNet required",
+                "active bridge or VNet supporting the requested VLAN configuration required",
             )
         clone(run, api, self.scope, vm, root, exists, enroll)
         run.emit(f"CREATED {vm.name}")

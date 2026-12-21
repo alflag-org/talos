@@ -78,6 +78,7 @@ class Cluster:
         self.requests = []
         self.secrets = []
         self.available = 100 * 1024**3
+        self.vlan_aware = False
 
     def handler(self, req):
         self.requests.append(req)
@@ -126,7 +127,13 @@ class Cluster:
         if path.endswith("/snapshot"):
             return self.snapshots
         if path.endswith("/network"):
-            return [{"iface": "vnet1", "active": "1"}]
+            return [
+                {
+                    "iface": "vnet1",
+                    "active": "1",
+                    "bridge_vlan_aware": int(self.vlan_aware),
+                }
+            ]
         if path.endswith("/pending"):
             return self.pending
         if path.endswith("/config"):
@@ -288,6 +295,21 @@ def test_site_receives_verified_machine_and_manual_audit_uses_read_only_role(
         running_uuid(environment.build(), "worker")
 
 
+def test_tag_requires_vlan_aware_bridge_and_must_match_on_repeat(pve):
+    pve.vms["worker"]["vlan_id"] = 120
+    assert pve.run("create", "worker") == 1
+    assert 110 not in pve.configs
+    pve.vlan_aware = True
+    assert pve.run("create", "worker") == 0
+    config = pve.configs[110]
+    assert "tag=120" in config["net0"].split(",")
+    writes = list(pve.writes)
+    assert pve.run("create", "worker") == 0
+    config["net0"] = config["net0"].replace("tag=120", "tag=130")
+    assert pve.run("create", "worker") == 1
+    assert pve.writes == writes
+
+
 def test_external_disk_is_observed_only_after_explicit_attachment(pve):
     vm = pve.vms["worker"]
     assert pve.run("create", "worker") == 0
@@ -356,6 +378,9 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
         ("ssh_key", KEY + "\n" + KEY),
         ("ssh_key", "private"),
         ("bridge", "br0,tag=10"),
+        ("vlan_id", True),
+        ("vlan_id", 0),
+        ("vlan_id", 4095),
         ("dns", ("invalid",)),
     ],
 )
