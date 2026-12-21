@@ -290,8 +290,7 @@ def execute(settings, action, name, api, emit):
     targets = list(placements(settings, name))
     if action == "delete" and any(consumers for _, _, consumers in targets):
         raise OperationError("image is referenced by a host recipe")
-    role = {"status": "api", "create": "template", "delete": "template_delete"}[action]
-    recipes = [ImageRecipe(p, i, api(p.alias, role), c) for p, i, c in targets]
+    recipes = [ImageRecipe(p, i, api(p.alias), c) for p, i, c in targets]
     if action == "status":
         results = []
         failed = False

@@ -1,10 +1,10 @@
-"""Resolve only the credentials needed for the selected operation."""
+"""Resolve one API token per Proxmox provider."""
 
 import argparse
 import fcntl
 import sys
 from contextlib import ExitStack, contextmanager
-from functools import cache, partial
+from functools import cache
 
 from . import images
 from .errors import AuthenticationError, ConfigurationError, OperationError
@@ -52,8 +52,8 @@ def exclusive(path, enabled=True):
         yield
 
 
-def token_names(provider, role):
-    return [f"{provider}.{role}_token_{field}" for field in ("id", "secret")]
+def token_names(provider):
+    return [f"{provider}.api_token_{field}" for field in ("id", "secret")]
 
 
 def arguments(command, argv):
@@ -72,8 +72,8 @@ def arguments(command, argv):
     return parser.parse_args(argv)
 
 
-def connect(stack, settings, source, role, values):
-    names = token_names(source.alias, role)
+def connect(stack, settings, source, values):
+    names = token_names(source.alias)
     values.update(credentials(settings, names))
     session = stack.enter_context(
         client(source.url.rstrip("/"), authorization(values, names))
@@ -87,7 +87,7 @@ def running_uuid(settings, name):
     if not host.vm:
         raise ConfigurationError("expected a virtual machine")
     with ExitStack() as stack:
-        api = connect(stack, settings, provider, "api", {})
+        api = connect(stack, settings, provider, {})
         config, state = Guest(api, provider.scope, host.vm).observe()
         if state != "running":
             raise OperationError("guest is not running")
@@ -96,8 +96,8 @@ def running_uuid(settings, name):
 
 def dispatch(command, args, settings, stack, values, emit):
     @cache
-    def api(provider, role):
-        return connect(stack, settings, settings.providers[provider], role, values)
+    def api(provider):
+        return connect(stack, settings, settings.providers[provider], values)
 
     if command == "host-ctl":
         config, host = settings.host(args.host)
@@ -110,7 +110,7 @@ def dispatch(command, args, settings, stack, values, emit):
             config,
             host,
             services,
-            partial(api, config.alias),
+            api(config.alias) if host.vm else None,
             settings.atlas,
         )
         recipe.execute(args.action)

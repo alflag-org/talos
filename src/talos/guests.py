@@ -336,10 +336,9 @@ class Guest:
                 verify(api, vm, image, creating=True)
         check(not vm.external_scsi1, "external data volumes require an existing VM")
         missing_image = not match(guests, image, self.node)
-        recipe = template() if missing_image else None
         before_clone()
         if missing_image:
-            recipe.create(run)
+            template.create(run)
             with run.step("placement.revalidate"):
                 guests, present = inspect_target(api, self.scope, vm)
                 check(
@@ -396,13 +395,13 @@ class Guest:
     def pending_admission(self, config):
         return config["description"].strip() == enrolling(self.vm, config)
 
-    def finish_admission(self, run, expected, writer):
+    def finish_admission(self, run, expected):
         config, _ = self.current(expected)
         if not self.pending_admission(config):
             return
         result = run.write(
             "close initial service admission",
-            writer().call,
+            self.api.call,
             "PUT",
             self.path + "/config",
             data={"digest": config["digest"], "description": identity(self.vm)},

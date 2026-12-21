@@ -60,7 +60,7 @@ and a pending marker bound to the clone UUID. A failed build can resume this
 step. Successful admission closes the marker. Explicit withdrawal closes it
 before changing any member, including when withdrawal later fails. Shutdown
 also cancels pending admission. Updates check the Proxmox configuration digest
-and require the VM token. A subsequent build preserves the existing membership.
+and require VM configuration privileges. A subsequent build preserves the existing membership.
 `start` never admits traffic. Use `host-ctl in HOST` to return from maintenance.
 
 ## Externally attached storage
@@ -163,9 +163,9 @@ placement. `hosts` lists declared consumers, even when stopped or absent.
 `linked_volumes` means the token cannot inspect the complete volume list.
 
 Remove host references only after retiring the hosts. Leave image placements
-declared until `image-ctl delete IMAGE` succeeds. The deletion token needs
+declared until `image-ctl delete IMAGE` succeeds. The provider token needs
 `Datastore.Allocate` on the image store for complete listings and on the import
-store to remove a retained download. Restrict this token to the managed stores
+store to remove a retained download. Restrict deletion permissions to the managed stores
 and template VMIDs. Protection, snapshots, unknown disks, changes, locks,
 linked volumes and guest references block deletion. Talos checks the template
 again after removing the verified import and confirms absence after deletion.

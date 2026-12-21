@@ -251,6 +251,7 @@ def pve(environment, monkeypatch):
     environment.providers = providers
 
     def resolve(names):
+        assert names == cli.token_names(names[0].split(".")[0])
         cluster.secrets.append(names)
         return dict(zip(names, ("token-id", "token-secret"), strict=True))
 
@@ -276,20 +277,20 @@ def pve(environment, monkeypatch):
     return cluster
 
 
-def test_image_status_uses_only_audit_credentials(pve, capsys):
+def test_image_status_uses_provider_token_without_writes(pve, capsys):
     assert pve.run("image-ctl", "status") == 0
     assert "hidden" not in capsys.readouterr().out
     assert not pve.writes
     assert pve.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
 
 
-def test_site_receives_verified_machine_and_manual_audit_uses_read_only_role(
+def test_site_receives_verified_machine_and_manual_audit_uses_provider_token(
     pve, environment
 ):
     assert pve.run("create", "worker") == 0
     assert pve.delegated == [("configure", VerifiedHost("worker", "192.0.2.10", UUID))]
     assert running_uuid(environment.build(), "worker") == UUID
-    assert pve.secrets[-1] == cli.token_names("proxmox", "api")
+    assert pve.secrets[-1] == cli.token_names("proxmox")
     pve.running = False
     with pytest.raises(OperationError):
         running_uuid(environment.build(), "worker")
@@ -350,8 +351,7 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
         "config",
         "start",
     ]
-    assert pve.secrets[0][0] == "proxmox.template_token_id"
-    assert pve.secrets[1][0] == "proxmox.vm_token_id"
+    assert pve.secrets == [cli.token_names("proxmox")] * 2
     assert pve.writes[-2][2]["sshkeys"].startswith("ssh-ed25519%20")
     assert pve.writes[-2][2]["ciuser"] == "ops"
     assert pve.run("create", "worker") == 0
@@ -482,7 +482,7 @@ def test_pending_rename_blocks_template_creation(pve, monkeypatch):
     assert not pve.writes
 
 
-def test_write_credentials_never_fall_back_to_audit(pve, environment):
+def test_incomplete_provider_token_stops_before_network(pve, environment):
     environment.provider.get_many = lambda names: {names[0]: "id"}
     assert pve.run("image-ctl", "create", "fc45") == 2
     assert not pve.requests
@@ -801,10 +801,7 @@ def web(pve, monkeypatch):
 
 def test_create_prepares_image_and_preserves_intentional_out(web):
     assert web.run("create", "worker") == 0
-    assert [keys[0] for keys in web.secrets] == [
-        "proxmox.vm_token_id",
-        "proxmox.template_token_id",
-    ]
+    assert web.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
     assert web.delegated[0] == ("configure", VerifiedHost("worker", "192.0.2.10", UUID))
     assert web.active == {"api", "web"}
     assert web.run("create", "worker") == 0
@@ -951,7 +948,7 @@ def test_generations_coexist_and_only_unused_placement_is_removed(pve, capsys):
     assert pve.run("image-ctl", "delete", "fc45") == 1
     assert not pve.writes and not pve.secrets
     assert pve.run("image-ctl", "delete", "new") == 0
-    assert pve.secrets[0] == cli.token_names("proxmox", "template_delete")
+    assert pve.secrets[0] == cli.token_names("proxmox")
     assert pve.run("image-ctl", "delete", "new") == 0
     assert [w[0] for w in pve.writes] == ["DELETE", "DELETE"]
     assert set(pve.configs) == {9000} and len(pve.imports) == 1
@@ -1136,6 +1133,7 @@ def test_image_placements_preflight_together_and_protect_all_references(
     other.available = 0
     assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes and not other.writes
+    assert pve.secrets == [cli.token_names("proxmox"), cli.token_names("west")]
     other.available = pve.available
     assert pve.run("image-ctl", "create", "fc45") == 0
     assert len(pve.writes) == len(other.writes) == 3

@@ -76,16 +76,13 @@ for upgrade and deletion rules.
 
 Talos verifies the cluster identity, quorum and target node before operating on a host or image. Use `tls_server_name` only when the connection alias differs from the verified certificate name. All API requests verify TLS. Each Proxmox provider uses its alias for the Atlas secret prefix.
 
-| Operation | Token pair for the example provider |
-| --- | --- |
-| Image status and service operations | `proxmox.api_token_id`, `proxmox.api_token_secret` |
-| Image import | `proxmox.template_token_id`, `proxmox.template_token_secret` |
-| Image deletion | `proxmox.template_delete_token_id`, `proxmox.template_delete_token_secret` |
-| VM creation and closing initial admission | `proxmox.vm_token_id`, `proxmox.vm_token_secret` |
-| Start and shutdown | `proxmox.power_token_id`, `proxmox.power_token_secret` |
-| VM deletion and its graceful shutdown | `proxmox.delete_token_id`, `proxmox.delete_token_secret` |
+All host and image operations share one token per provider. For the example
+provider, register `proxmox.api_token_id` and `proxmox.api_token_secret` in Atlas.
+Grant cluster-wide audit visibility and scope additional privileges to the
+operations and resources in use. Image status requires read access to import
+storage. Image deletion requires full storage visibility and template removal.
 
-Require cluster-wide audit visibility for each token. Image status also needs read access to import storage. Reserve full storage visibility and template removal for the image deletion token. Scope additional privileges to the selected operations and resources. Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different lock path. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-ctl start HOST`. Retained imports and conflicting guests require inspection.
+Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different lock path. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-ctl start HOST`. Retained imports and conflicting guests require inspection.
 
 ## Development
 

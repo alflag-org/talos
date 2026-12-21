@@ -28,15 +28,11 @@ class HostRecipe:
         self.recipe = host.recipe
         self.atlas = atlas
         self.services = services
-        self.api = api
-        self.guest = None
+        self.guest = Guest(api, config.scope, host.vm) if host.vm else None
         self.lifecycle = Lifecycle(atlas, host) if self.recipe.lifecycle else None
 
     def execute(self, action):
-        role, operation = ACTIONS[action]
-        if self.host.vm:
-            self.guest = Guest(self.api(role), self.config.scope, self.host.vm)
-        operation(self)
+        ACTIONS[action](self)
 
     def identity(self, *, running=False, expected=None):
         if not self.guest:
@@ -92,8 +88,8 @@ class HostRecipe:
         if self.guest:
             self.guest.ensure(
                 self.run,
-                template=lambda: ImageRecipe(
-                    self.config, self.host.vm.template, self.api("template")
+                template=ImageRecipe(
+                    self.config, self.host.vm.template, self.guest.api
                 ),
                 enroll=auto,
                 before_clone=self.before_clone,
@@ -135,7 +131,7 @@ class HostRecipe:
     def close_admission(self, identity):
         if self.guest:
             with self.run.step("traffic.close"):
-                self.guest.finish_admission(self.run, identity, lambda: self.api("vm"))
+                self.guest.finish_admission(self.run, identity)
 
     def start(self):
         with self.run.step("infra.start"):
@@ -167,10 +163,6 @@ class HostRecipe:
     def service_in(self):
         with self.run.step("placement.identity"):
             identity = self.identity(running=True)
-            if self.guest and self.guest.pending_admission(
-                self.guest.current(identity)[0]
-            ):
-                self.api("vm")
         with self.run.step("application.verify"):
             self.recipe.verify(self.verified_host(identity))
         self.monitoring("verify", identity)
@@ -282,10 +274,10 @@ class HostRecipe:
 
 
 ACTIONS = {
-    "create": ("vm", HostRecipe.create),
-    "start": ("power", HostRecipe.start),
-    "stop": ("power", HostRecipe.stop),
-    "in": ("api", HostRecipe.service_in),
-    "out": ("api", HostRecipe.service_out),
-    "delete": ("delete", HostRecipe.delete),
+    "create": HostRecipe.create,
+    "start": HostRecipe.start,
+    "stop": HostRecipe.stop,
+    "in": HostRecipe.service_in,
+    "out": HostRecipe.service_out,
+    "delete": HostRecipe.delete,
 }
