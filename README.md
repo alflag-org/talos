@@ -40,7 +40,7 @@ condition. There are no runtime overrides.
 
 | Command | Effect |
 | --- | --- |
-| `host-ctl stage resolver-next` | Boot a fresh unprivileged Fedora LXC from a local SHA-256 pinned archive. Leaves autostart off. Verify the SSH host key before configuration. |
+| `host-ctl stage resolver-next` | Boot a fresh unprivileged Fedora LXC with nesting enabled from a local SHA-256 pinned archive. Leaves autostart off. Verify the SSH host key before configuration. |
 | `host-ctl create worker01` | Prepare a missing template and VM, run the site recipe, register monitoring and follow the initial admission policy. |
 | `host-ctl start worker01` | Start a stopped VM without admitting traffic. |
 | `host-ctl stop worker01` | Shut down gracefully after every member has drained. |

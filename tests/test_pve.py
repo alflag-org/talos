@@ -1291,6 +1291,7 @@ def test_stage_container_once_without_enrollment(staging):
     upload, create, start = staging.writes
     assert upload[2]["checksum"] == staging.containers[0].sha256
     assert create[2]["unprivileged"] == "1"
+    assert create[2]["features"] == "nesting=1"
     assert create[2]["onboot"] == create[2]["start"] == "0"
     assert create[2]["ssh-public-keys"] == KEY
     assert start[1].endswith("/lxc/110/status/start")

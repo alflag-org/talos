@@ -70,6 +70,7 @@ def verify(config, ct):
         and config.get("hostname") == ct.name
         and config.get("description", "").strip() == identity(ct)
         and config.get("unprivileged") == 1
+        and config.get("features") == "nesting=1"
         and config.get("ostype") == "fedora"
         and config.get("cores") == ct.cores
         and config.get("memory") == ct.memory_mib
@@ -138,6 +139,8 @@ def stage(run, api, scope, ct):
             ostemplate=volume,
             ostype="fedora",
             unprivileged=1,
+            # Fedora systemd requires a nested cgroup hierarchy on Proxmox.
+            features="nesting=1",
             onboot=0,
             start=0,
             rootfs=f"{ct.storage}:{ct.disk_gib}",
