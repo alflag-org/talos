@@ -44,12 +44,16 @@ class VM:
     dns: tuple[str, ...]
     ssh_key: str
     external_scsi1: str | None = None
+    vlan_id: int | None = None
 
 
 def identity(target):
     allocation = asdict(target)
     # An externally attached volume can be declared after the original clone.
     allocation.pop("external_scsi1", None)
+    # Preserve the ownership marker of existing untagged guests.
+    if allocation.get("vlan_id") is None:
+        allocation.pop("vlan_id", None)
     payload = json.dumps(allocation, sort_keys=True).encode()
     return "talos-" + hashlib.sha256(payload).hexdigest()
 
@@ -108,6 +112,8 @@ def validate_vm(vm, templates):
     number(vm.memory_mib, 1024, 1048576, "memory_mib")
     number(vm.disk_gib, 5, 65536, "disk_gib")
     label(vm.bridge, "bridge", r"[A-Za-z][A-Za-z0-9_-]{0,14}")
+    if vm.vlan_id is not None:
+        number(vm.vlan_id, 1, 4094, "vlan_id")
     if vm.external_scsi1 is not None:
         label(
             vm.external_scsi1,

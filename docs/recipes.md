@@ -4,6 +4,10 @@ A site declares each host once as a `Host(machine, recipe)`. Give a
 `ProxmoxProvider` its templates and VM hosts. A `ManagedProvider` accepts
 only preinstalled machines with independently verified SMBIOS UUIDs.
 
+For a tagged guest interface, set `VM.vlan_id` to the access VLAN on a
+VLAN-aware bridge. Omit it for an untagged interface or a VNet that already
+selects the network. The tag is part of the guest identity.
+
 ```python
 from talos import Host, Machine, ManagedProvider, Recipe, Route, VerifiedHost
 
