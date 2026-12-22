@@ -1,4 +1,4 @@
-"""Site-owned allocation and backup evidence, independent of the live PVE guest."""
+"""Site-owned allocation evidence, independent of the live PVE guest."""
 
 import json
 from uuid import UUID
@@ -13,22 +13,21 @@ class Lifecycle:
         self.host = host
 
     def call(self, action, identity, *, capture=False):
-        return invoke(
-            self.atlas,
-            self.host.recipe.lifecycle,
-            action,
-            identity,
-            self.host.name,
-            self.host.address,
-            timeout=3600,
-            capture=capture,
-        )
+        adapter = self.host.recipe.lifecycle
+        args = (action, identity, self.host.name, self.host.address)
+        if callable(adapter):
+            return adapter(*args)
+        raw = invoke(self.atlas, adapter, *args, timeout=3600, capture=capture)
+        if capture:
+            try:
+                return json.loads(raw)
+            except (TypeError, ValueError):
+                raise OperationError("invalid allocation evidence") from None
 
     def evidence(self, action, expected=None):
         """Never authorize removal using only the ID reported by the guest itself."""
-        raw = self.call(action, expected or self.host.external_id, capture=True)
+        data = self.call(action, expected or self.host.external_id, capture=True)
         try:
-            data = json.loads(raw)
             if not isinstance(data, dict) or set(data) != {
                 "target",
                 "address",
@@ -47,9 +46,9 @@ class Lifecycle:
                 slot != self.host.external_id
                 or not UUID(uid).int
                 or str(UUID(uid)) != uid
-                or state not in ("bound", "backed-up", "released")
+                or state not in ("bound", "deleting", "released")
             ):
                 raise ValueError
             return target, state
         except (AttributeError, TypeError, ValueError):
-            raise OperationError("invalid allocation or backup evidence") from None
+            raise OperationError("invalid allocation evidence") from None
