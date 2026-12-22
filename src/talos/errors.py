@@ -11,3 +11,8 @@ class AuthenticationError(RuntimeError):
 
 class OperationError(RuntimeError):
     """A recipe step failed or the observed state is unsafe."""
+
+
+def check(condition, message):
+    if not condition:
+        raise OperationError(message)

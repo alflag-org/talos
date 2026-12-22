@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cloud import identity, label, number, validate_network
-from .errors import ConfigurationError
-from .guests import capacity, check, check_conflicts, cluster_guests, task
+from .errors import ConfigurationError, check
+from .guests import capacity, check_conflicts, cluster_guests, task
 from .proxmox import properties
 
 

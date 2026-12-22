@@ -89,6 +89,9 @@ Use a single controller and coordinate external writers. The local lock does not
 
 ## Development
 
+Build from a Git checkout or a generated source distribution. Package versions
+come from Git metadata. Pin the full commit when installing from Git.
+
 ```sh
 mise run setup
 mise run check

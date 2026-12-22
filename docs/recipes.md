@@ -37,7 +37,8 @@ rack = ManagedProvider(
 
 Implement the site functions in the calling application. Hooks are trusted Python
 and must raise on failure. Keep credentials and raw diagnostics out of exceptions.
-Bind configuration to the exact name, address and UUID. Talos calls `configure`
+Bind configuration to the exact name, address, UUID and provider allocation
+(`VerifiedHost.external_id`). Talos calls `configure`
 once per running host build and `verify` after configuration and on explicit
 admission. Hooks run under the same lock as the lifecycle. A direct convergence
 command should take `exclusive(lock)` and use `running_uuid(infrastructure, name)`
@@ -51,25 +52,20 @@ The default `on_create="standby"` requires explicit admission. Choosing
 `allocation` are checked against the catalog before provider access.
 Adapters own their credentials and must never call the lifecycle recursively.
 
-## Ordered host operations
+## Host lifecycle
 
-Choose a shared `Lifecycle` on the recipe. Each operation runs its tuple from left
-to right under the host command lock. Insert Python functions where a host needs
-additional work. The [built-in steps](../src/talos/lifecycle.py) must occur once
-in their defined order. For example, use
-`Lifecycle(service_in=(warmup, "admit", notify))` to prepare the host before
-admission and notify only after every route is serving. Pass it as `lifecycle=`
-when constructing a recipe.
+All providers use [the same host operations](../src/talos/lifecycle.py).
+A recipe supplies configuration, verification and membership policy. The
+provider handles machine preparation, identity and initial membership evidence.
+Give each cluster a unique alias and scope. A VMID can recur on another
+cluster. Host names and addresses must be unique across the site.
 
-A function receives a `Target` describing the allocation. Its external ID may
-identify a slot before the guest exists. Use `configure` for guest changes
-that require a verified machine UUID. A failure stops later steps and a retry
-can repeat completed work. Keep site functions safe to repeat.
-
-Initial admission uses the same `service_in` steps as explicit admission.
-Deletion verifies ownership before invoking site code and uses `service_out`
-before shutdown. Recovery of a missing guest with pending deletion resumes
-at `release` and skips steps requiring the guest.
+Creation applies the configuration once, verifies it, checks monitoring when
+configured and evaluates initial admission. Explicit admission repeats the
+checks. Both paths admit the same set of routes. Withdrawal disables every
+route before waiting for drainage. Deletion verifies ownership before
+withdrawal and shutdown. A missing guest with confirmed deletion intent
+resumes at cleanup. Keep site hooks safe to repeat after a failure.
 
 ## Construction and retry
 
