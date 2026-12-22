@@ -11,7 +11,7 @@ from pathlib import Path
 from talos import Infrastructure, ProxmoxProvider, host_cli, image_cli
 
 
-def build():
+def build(action=None, host=None):
     provider = ProxmoxProvider(
         alias="proxmox",
         cluster="example-cluster",
@@ -28,7 +28,9 @@ lock = Path("/var/lib/atlas/daedalus.lock")
 
 Supply a `resolve_secrets(names)` function returning the requested name-to-value
 mapping. The CLI calls the builder after parsing arguments and taking the
-mutation lock. Define providers without network access or side effects. Use
+mutation lock. The host builder receives the action and host name so it can
+include a planned machine for its own creation only. The image builder receives
+no arguments. Keep provider definitions side-effect free. Use
 one stable lock path across all controller releases.
 
 ## Host operations
@@ -53,8 +55,7 @@ A stopped VM stays stopped. Repeating `create` preserves an intentional withdraw
 A preinstalled machine supports `create`, `in` and `out` only.
 
 Deletion requires independent allocation evidence. Arrange any required backups
-before invoking `delete`. Talos does not take or validate backups. The recipe
-remains in Git. A later `create` must reacquire the reservation and creates a fresh disk.
+before invoking `delete`. Talos does not take or validate backups. The site retains the recipe assignment. A later `create` must reacquire the reservation and creates a fresh disk.
 It does not restore application data.
 
 See [Writing recipes](docs/recipes.md) for the contract and failure handling.

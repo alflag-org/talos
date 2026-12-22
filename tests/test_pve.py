@@ -12,18 +12,19 @@ from talos import (
     VM,
     Container,
     Host,
+    Lifecycle,
     ProxmoxProvider,
     Recipe,
     Route,
     Template,
     VerifiedHost,
+    allocation,
     cli,
     guests,
-    lifecycle,
     recipes,
     running_uuid,
 )
-from talos.errors import OperationError
+from talos.errors import ConfigurationError, OperationError
 from talos.images import import_id
 
 KEY = (
@@ -65,7 +66,7 @@ class Cluster:
                 ssh_key=KEY,
             )
         }
-        self.policy = {"services": {}}
+        self.policy = {"routes": {}}
         self.rows = [
             {"type": "node", "node": "node1", "status": "online", "private": "hidden"}
         ]
@@ -364,7 +365,7 @@ def test_external_disk_is_observed_only_after_explicit_attachment(pve):
     assert pve.run("create", "worker") == 1
     vm["external_scsi1"] = "fast:vm-110-disk-1"
     assert pve.run("create", "worker") == 0
-    pve.policy["lifecycle"] = "allocation"
+    pve.policy["allocation"] = "allocation"
     assert pve.run("delete", "worker") == 2
     config["scsi1"] = "fast:vm-110-disk-2,size=100G"
     assert pve.run("create", "worker") == 1
@@ -629,9 +630,9 @@ def test_retry_after_interrupted_resize_never_reclones(pve, monkeypatch):
 
 def test_shutdown_requires_explicit_membership_and_rechecks_power(allocated):
     pve = allocated
-    pve.policy["services"] = None
+    pve.policy["routes"] = None
     assert pve.run("stop", "worker") == 2
-    pve.policy["services"] = {}
+    pve.policy["routes"] = {}
     for name in ("stop", "stop", "start", "start"):
         assert pve.run(name, "worker") == 0
     assert [path.split("/")[-1] for _, path, _ in pve.writes] == ["shutdown", "start"]
@@ -663,7 +664,7 @@ def test_all_services_must_be_drained(allocated, monkeypatch):
     from talos.services import AtlasService, State
 
     pve = allocated
-    pve.policy["services"] = {name: Route("traffic") for name in ("blue", "green")}
+    pve.policy["routes"] = {name: Route("traffic") for name in ("blue", "green")}
     for busy in [State(True, False, True), State(False, False, True)]:
         monkeypatch.setattr(
             AtlasService,
@@ -679,7 +680,7 @@ def test_all_services_must_be_drained(allocated, monkeypatch):
 @pytest.fixture
 def lifecycle_policy(allocated, monkeypatch):
     pve = allocated
-    pve.policy.update(lifecycle="allocation", monitoring="watch")
+    pve.policy.update(allocation="allocation", monitoring="watch")
     pve.proof = {"state": "bound", "target": INCARNATION, "address": "192.0.2.10"}
     pve.actions = []
 
@@ -699,7 +700,7 @@ def lifecycle_policy(allocated, monkeypatch):
             pve.proof["state"] = "bound"
         return json.dumps(pve.proof).encode() if capture else None
 
-    monkeypatch.setattr(lifecycle, "invoke", site)
+    monkeypatch.setattr(allocation, "invoke", site)
     return pve
 
 
@@ -753,7 +754,7 @@ def test_deletion_requires_confirmed_intent_and_stable_guest(
     lifecycle_policy, reason, monkeypatch, capsys
 ):
     pve = lifecycle_policy
-    site = lifecycle.invoke
+    site = allocation.invoke
 
     def fail(*args, **kwargs):
         if args[2] == "authorize" and reason == "denied":
@@ -767,7 +768,7 @@ def test_deletion_requires_confirmed_intent_and_stable_guest(
                 return b"private-response"
         return site(*args, **kwargs)
 
-    monkeypatch.setattr(lifecycle, "invoke", fail)
+    monkeypatch.setattr(allocation, "invoke", fail)
     assert pve.run("delete", "worker") == 1
     assert 110 in pve.configs and "release" not in pve.actions
     assert pve.running == (reason == "denied")
@@ -780,6 +781,14 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     pve = lifecycle_policy
     original = recipes.invoke
     cleanup = []
+    steps = []
+    pve.policy["lifecycle"] = Lifecycle(
+        delete=(
+            lambda host: steps.append("start"),
+            *Lifecycle.delete,
+            lambda host: steps.append("end"),
+        ),
+    )
 
     def interrupt(atlas, name, *args, **kwargs):
         if name == "watch" and args[0] == "unregister":
@@ -797,6 +806,7 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     assert pve.run("delete", "worker") == 0
     assert pve.actions[4:] == ["authorize"]
     assert cleanup == ["unregister", "unregister"]
+    assert steps == ["start", "end"]
     assert [method for method, _, _ in pve.writes] == ["POST", "DELETE"]
     assert pve.run("create", "worker") == 0
     assert pve.actions[-2:] == ["reserve", "bind"]
@@ -825,7 +835,7 @@ def test_python_allocation_hook_retries_a_lost_delete_confirmation(pve):
             record.update(state="released")
         return record
 
-    pve.policy["lifecycle"] = allocate
+    pve.policy["allocation"] = allocate
     assert pve.run("create", "worker") == 0
     assert pve.run("delete", "worker") == 1
     assert 110 in pve.configs and not pve.running
@@ -855,7 +865,7 @@ def web(pve, monkeypatch):
     pve.policy.update(
         on_create="serving",
         monitoring="watch",
-        services={name: Route("traffic") for name in ("api", "web")},
+        routes={name: Route("traffic") for name in ("api", "web")},
     )
     pve.active = set()
     pve.unhealthy = set()
@@ -962,8 +972,8 @@ def test_preflight_reports_missing_commands_before_mutation(pve, monkeypatch, ca
     ops.update(
         on_create="serving",
         monitoring="observer",
-        lifecycle="allocation",
-        services={"web": Route("web-routing")},
+        allocation="allocation",
+        routes={"web": Route("web-routing")},
     )
 
     def catalog(argv, **kwargs):
@@ -1379,3 +1389,60 @@ def test_modified_rootfs_never_uploaded(staging):
     Path(staging.containers[0].archive).write_bytes(b"changed")
     assert staging.run("stage", "resolver-next") == 1
     assert not staging.writes
+
+
+def test_host_steps_wrap_manual_and_initial_admission_once_for_all_routes(web):
+    events = []
+
+    def record(label):
+        def step(host):
+            events.append((label, host.name, len(web.active)))
+
+        return step
+
+    web.policy["lifecycle"] = Lifecycle(
+        create=(record("start"), *Lifecycle.create, record("finish")),
+        service_in=(record("ready"), "admit", record("serving")),
+        service_out=("withdraw", "drain", record("detached")),
+    )
+    assert web.run("create", "worker") == 0
+    assert web.run("out", "worker") == 0
+    assert web.run("in", "worker") == 0
+    assert events == [
+        ("start", "worker", 0),
+        ("ready", "worker", 0),
+        ("serving", "worker", 2),
+        ("finish", "worker", 2),
+        ("detached", "worker", 0),
+        ("ready", "worker", 0),
+        ("serving", "worker", 2),
+    ]
+
+
+def test_failed_host_step_stops_admission_and_later_steps(web):
+    def fail(host):
+        raise OperationError("cannot admit")
+
+    web.policy["lifecycle"] = Lifecycle(service_in=(fail, "admit", pytest.fail))
+    assert web.run("create", "worker") == 1
+    assert web.running and not web.transitions
+
+
+def test_delete_runs_host_withdrawal_before_release(web, lifecycle_policy):
+    events = []
+    web.policy["lifecycle"] = Lifecycle(
+        service_out=("withdraw", "drain", lambda host: events.append("drained")),
+        delete=(*Lifecycle.delete, lambda host: events.append("released")),
+    )
+    assert web.run("delete", "worker") == 0
+    assert events == ["drained", "released"]
+
+
+def test_lifecycle_cannot_bypass_protected_steps():
+    for changes in (
+        dict(delete=("release",)),
+        dict(service_out=("drain", "withdraw")),
+        dict(create=(*Lifecycle.create, "apply")),
+    ):
+        with pytest.raises(ConfigurationError):
+            Lifecycle(**changes)

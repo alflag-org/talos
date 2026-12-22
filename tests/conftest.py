@@ -12,7 +12,7 @@ def environment(tmp_path, monkeypatch):
         path=tmp_path / "operation.lock", provider=SimpleNamespace(), requests=[]
     )
 
-    def build():
+    def build(action=None, host=None):
         return Infrastructure(
             state.providers(), atlas="/bin/atlas", secrets=state.provider.get_many
         )

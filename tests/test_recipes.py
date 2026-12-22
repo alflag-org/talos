@@ -27,7 +27,7 @@ def managed(environment):
         def configure(self, host):
             assert host.machine_id == MACHINE
 
-    environment.policy = {"services": {"web": Route("web-routing")}}
+    environment.policy = {"routes": {"web": Route("web-routing")}}
     environment.extra = []
     machine = Machine("machine", "192.0.2.44", MACHINE)
 
@@ -42,7 +42,7 @@ def managed(environment):
 
 
 def test_service_cannot_invoke_a_talos_command(managed, environment):
-    environment.policy["services"]["web"] = Route("host-ctl")
+    environment.policy["routes"]["web"] = Route("host-ctl")
     assert managed("out", "machine") == 2
 
 

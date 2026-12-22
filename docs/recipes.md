@@ -29,7 +29,7 @@ rack = ManagedProvider(
     hosts=(
         Host(
             Machine("worker01", "192.0.2.10", "92bd45a2-b69d-4a1f-8fc9-09eeafdd14f6"),
-            Web(services={"queue": Route("queue-routing")}, monitoring="host-monitor"),
+            Web(routes={"queue": Route("queue-routing")}, monitoring="host-monitor"),
         ),
     ),
 )
@@ -43,13 +43,33 @@ admission. Hooks run under the same lock as the lifecycle. A direct convergence
 command should take `exclusive(lock)` and use `running_uuid(infrastructure, name)`
 for a VM. Avoid recursively launching a command that takes the same lock.
 
-Declare all members in `services`. Use `{}` for a host without service bindings.
+Declare all members in `routes`. Use `{}` for a host without service bindings.
 `Route` selects an Atlas command. A local HTTP member uses
 `HAProxyBinding(socket=..., backend=..., server=..., port=..., health_path=...)`.
 The default `on_create="standby"` requires explicit admission. Choosing
 `"serving"` requires at least one member. Atlas commands for `monitoring` and VM
-`lifecycle` are checked against the catalog before provider access.
+`allocation` are checked against the catalog before provider access.
 Adapters own their credentials and must never call the lifecycle recursively.
+
+## Ordered host operations
+
+Choose a shared `Lifecycle` on the recipe. Each operation runs its tuple from left
+to right under the host command lock. Insert Python functions where a host needs
+additional work. The [built-in steps](../src/talos/lifecycle.py) must occur once
+in their defined order. For example, use
+`Lifecycle(service_in=(warmup, "admit", notify))` to prepare the host before
+admission and notify only after every route is serving. Pass it as `lifecycle=`
+when constructing a recipe.
+
+A function receives a `Target` describing the allocation. Its external ID may
+identify a slot before the guest exists. Use `configure` for guest changes
+that require a verified machine UUID. A failure stops later steps and a retry
+can repeat completed work. Keep site functions safe to repeat.
+
+Initial admission uses the same `service_in` steps as explicit admission.
+Deletion verifies ownership before invoking site code and uses `service_out`
+before shutdown. Recovery of a missing guest with pending deletion resumes
+at `release` and skips steps requiring the guest.
 
 ## Construction and retry
 
@@ -116,7 +136,7 @@ initial state blocks automatic admission. Use `standby` with HAProxy on hardware
 
 ## Allocation policy
 
-Set `Recipe.lifecycle` to a Python callable `(action, target, host, address)`
+Set `Recipe.allocation` to a Python callable `(action, target, host, address)`
 or an Atlas command name. Both receive four strings. Python hooks run under
 the calling process's lock and raise on failure. Commands receive the same
 arguments and must exit nonzero on failure. The slot is
