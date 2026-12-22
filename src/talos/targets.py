@@ -7,7 +7,6 @@ from typing import Literal
 
 from .cloud import VM
 from .errors import ConfigurationError
-from .lifecycle import Lifecycle
 from .services import HAProxyBinding, Route, command, identifier, require_commands
 
 
@@ -16,6 +15,7 @@ class VerifiedHost:
     name: str
     address: str
     machine_id: str
+    external_id: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -25,7 +25,6 @@ class Recipe(ABC):
     routes: dict[str, Route | HAProxyBinding]
     on_create: Literal["standby", "serving"] = "standby"
     monitoring: str | None = None
-    lifecycle: Lifecycle = Lifecycle()
     allocation: str | Callable[[str, str, str, str], dict | None] | None = None
 
     @abstractmethod
@@ -63,8 +62,6 @@ def validate_recipe(host):
     policy = host.recipe
     if not isinstance(policy, Recipe) or not isinstance(policy.routes, dict):
         raise ConfigurationError("declare explicit service bindings")
-    if not isinstance(policy.lifecycle, Lifecycle):
-        raise ConfigurationError("expected a host lifecycle")
     if policy.monitoring is not None:
         command(policy.monitoring)
     if policy.allocation is not None:

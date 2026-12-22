@@ -7,10 +7,9 @@ from urllib.parse import quote
 
 from .cloud import identity
 from .config import ProxmoxProvider
-from .errors import AuthenticationError, ConfigurationError, OperationError
+from .errors import AuthenticationError, ConfigurationError, OperationError, check
 from .guests import (
     capacity,
-    check,
     check_conflicts,
     cluster_guests,
     match,

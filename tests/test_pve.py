@@ -12,7 +12,6 @@ from talos import (
     VM,
     Container,
     Host,
-    Lifecycle,
     ProxmoxProvider,
     Recipe,
     Route,
@@ -21,10 +20,10 @@ from talos import (
     allocation,
     cli,
     guests,
-    recipes,
+    lifecycle,
     running_uuid,
 )
-from talos.errors import ConfigurationError, OperationError
+from talos.errors import OperationError
 from talos.images import import_id
 
 KEY = (
@@ -304,7 +303,7 @@ def pve(environment, monkeypatch):
     def delegate(atlas, name, *args, **kwargs):
         cluster.delegated.append((name, *args))
 
-    monkeypatch.setattr(recipes, "invoke", delegate)
+    monkeypatch.setattr(lifecycle, "invoke", delegate)
 
     environment.provider.get_many = resolve
     environment.handler = cluster.handler
@@ -323,7 +322,9 @@ def test_site_receives_verified_machine_and_manual_audit_uses_provider_token(
     pve, environment
 ):
     assert pve.run("create", "worker") == 0
-    assert pve.delegated == [("configure", VerifiedHost("worker", "192.0.2.10", UUID))]
+    assert pve.delegated == [
+        ("configure", VerifiedHost("worker", "192.0.2.10", UUID, "demo/node1/110"))
+    ]
     assert running_uuid(environment.build(), "worker") == UUID
     assert pve.secrets[-1] == cli.token_names("proxmox")
     pve.running = False
@@ -653,7 +654,7 @@ def test_create_delegates_verified_host_and_aborts_before_monitoring(
     pve.recipe = Reject
     pve.delegated.clear()
     assert pve.run("create", "worker") == 1
-    assert calls == [VerifiedHost("worker", "192.0.2.10", UUID)]
+    assert calls == [VerifiedHost("worker", "192.0.2.10", UUID, "demo/node1/110")]
     assert pve.delegated == [("configure", calls[0])]
     pve.running = False
     assert pve.run("create", "worker") == 1
@@ -779,16 +780,8 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     lifecycle_policy, monkeypatch
 ):
     pve = lifecycle_policy
-    original = recipes.invoke
+    original = lifecycle.invoke
     cleanup = []
-    steps = []
-    pve.policy["lifecycle"] = Lifecycle(
-        delete=(
-            lambda host: steps.append("start"),
-            *Lifecycle.delete,
-            lambda host: steps.append("end"),
-        ),
-    )
 
     def interrupt(atlas, name, *args, **kwargs):
         if name == "watch" and args[0] == "unregister":
@@ -798,7 +791,7 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
                 raise OperationError("monitoring unavailable")
         return original(atlas, name, *args, **kwargs)
 
-    monkeypatch.setattr(recipes, "invoke", interrupt)
+    monkeypatch.setattr(lifecycle, "invoke", interrupt)
     assert pve.run("delete", "worker") == 1
     assert pve.actions == ["authorize", "begin-delete"]
     assert pve.run("delete", "worker") == 0
@@ -806,7 +799,6 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     assert pve.run("delete", "worker") == 0
     assert pve.actions[4:] == ["authorize"]
     assert cleanup == ["unregister", "unregister"]
-    assert steps == ["start", "end"]
     assert [method for method, _, _ in pve.writes] == ["POST", "DELETE"]
     assert pve.run("create", "worker") == 0
     assert pve.actions[-2:] == ["reserve", "bind"]
@@ -898,7 +890,10 @@ def web(pve, monkeypatch):
 def test_create_prepares_image_and_preserves_intentional_out(web):
     assert web.run("create", "worker") == 0
     assert web.secrets == [["proxmox.api_token_id", "proxmox.api_token_secret"]]
-    assert web.delegated[0] == ("configure", VerifiedHost("worker", "192.0.2.10", UUID))
+    assert web.delegated[0] == (
+        "configure",
+        VerifiedHost("worker", "192.0.2.10", UUID, "demo/node1/110"),
+    )
     assert web.active == {"api", "web"}
     assert web.run("create", "worker") == 0
     assert web.run("stop", "worker") == 1
@@ -951,7 +946,7 @@ def test_monitoring_failure_blocks_all_admissions(web, monkeypatch):
         if command == "watch" and args[0] == "verify":
             raise OperationError("not monitored")
 
-    monkeypatch.setattr(recipes, "invoke", fail)
+    monkeypatch.setattr(lifecycle, "invoke", fail)
     assert web.run("create", "worker") == 1
     assert web.run("in", "worker") == 1
     assert not web.transitions
@@ -1198,11 +1193,9 @@ def test_no_images_is_a_valid_read_only_configuration(pve, capsys):
     assert not pve.secrets and not pve.requests
 
 
-def test_image_placements_preflight_together_and_protect_all_references(
-    pve, environment
-):
+@pytest.fixture
+def west(pve, environment):
     other = Cluster()
-    pve.vms.clear()
     pve.extra.append(
         ProxmoxProvider(
             alias="west",
@@ -1226,6 +1219,33 @@ def test_image_placements_preflight_together_and_protect_all_references(
         return other.handler(request)
 
     environment.handler = route
+    return other
+
+
+def test_same_vmid_is_bound_only_to_the_selected_cluster(pve, west, environment):
+    from dataclasses import replace
+
+    provider = pve.extra[0]
+    spec = dict(pve.vms["worker"], address="192.0.2.11/24")
+    vm = VM(name="worker-west", template=provider.templates[0], **spec)
+    pve.extra[0] = replace(provider, hosts=(Host(vm, pve.recipe(**pve.policy)),))
+    assert pve.run("create", vm.name) == 0
+    assert pve.delegated == [
+        (
+            "configure",
+            VerifiedHost(vm.name, "192.0.2.11", UUID, "west-cluster/node1/110"),
+        )
+    ]
+    assert running_uuid(environment.build(), vm.name) == UUID
+    assert pve.run("stop", vm.name) == 0
+    assert not west.running and west.writes
+    assert not pve.requests
+    assert pve.secrets == [cli.token_names("west")] * 3
+
+
+def test_image_placements_preflight_together_and_protect_all_references(pve, west):
+    pve.vms.clear()
+    other = west
     other.available = 0
     assert pve.run("image-ctl", "create", "fc45") == 1
     assert not pve.writes and not other.writes
@@ -1391,58 +1411,24 @@ def test_modified_rootfs_never_uploaded(staging):
     assert not staging.writes
 
 
-def test_host_steps_wrap_manual_and_initial_admission_once_for_all_routes(web):
-    events = []
+def test_create_and_explicit_admission_verify_once_per_host(web):
+    class Site(web.recipe):
+        def verify(self, host):
+            web.delegated.append(("verify", host))
 
-    def record(label):
-        def step(host):
-            events.append((label, host.name, len(web.active)))
-
-        return step
-
-    web.policy["lifecycle"] = Lifecycle(
-        create=(record("start"), *Lifecycle.create, record("finish")),
-        service_in=(record("ready"), "admit", record("serving")),
-        service_out=("withdraw", "drain", record("detached")),
-    )
+    web.recipe = Site
     assert web.run("create", "worker") == 0
+    assert web.active == {"api", "web"}
     assert web.run("out", "worker") == 0
+    assert not web.active
     assert web.run("in", "worker") == 0
-    assert events == [
-        ("start", "worker", 0),
-        ("ready", "worker", 0),
-        ("serving", "worker", 2),
-        ("finish", "worker", 2),
-        ("detached", "worker", 0),
-        ("ready", "worker", 0),
-        ("serving", "worker", 2),
+    assert web.active == {"api", "web"}
+    target = VerifiedHost("worker", "192.0.2.10", UUID, "demo/node1/110")
+    assert web.delegated == [
+        ("configure", target),
+        ("verify", target),
+        ("watch", "register", INCARNATION, target.name, target.address),
+        ("watch", "verify", INCARNATION, target.name, target.address),
+        ("verify", target),
+        ("watch", "verify", INCARNATION, target.name, target.address),
     ]
-
-
-def test_failed_host_step_stops_admission_and_later_steps(web):
-    def fail(host):
-        raise OperationError("cannot admit")
-
-    web.policy["lifecycle"] = Lifecycle(service_in=(fail, "admit", pytest.fail))
-    assert web.run("create", "worker") == 1
-    assert web.running and not web.transitions
-
-
-def test_delete_runs_host_withdrawal_before_release(web, lifecycle_policy):
-    events = []
-    web.policy["lifecycle"] = Lifecycle(
-        service_out=("withdraw", "drain", lambda host: events.append("drained")),
-        delete=(*Lifecycle.delete, lambda host: events.append("released")),
-    )
-    assert web.run("delete", "worker") == 0
-    assert events == ["drained", "released"]
-
-
-def test_lifecycle_cannot_bypass_protected_steps():
-    for changes in (
-        dict(delete=("release",)),
-        dict(service_out=("drain", "withdraw")),
-        dict(create=(*Lifecycle.create, "apply")),
-    ):
-        with pytest.raises(ConfigurationError):
-            Lifecycle(**changes)

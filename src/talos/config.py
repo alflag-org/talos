@@ -8,7 +8,8 @@ from uuid import UUID
 
 from .cloud import Template, label, number, require, validate_template, validate_vm
 from .containers import Container
-from .errors import ConfigurationError
+from .errors import ConfigurationError, check
+from .guests import Guest
 from .targets import Host, Machine, Target, validate_recipe
 
 
@@ -26,6 +27,9 @@ class ProxmoxProvider:
     def scope(self):
         return self.cluster
 
+    def bind(self, host, api):
+        return Guest(api(self.alias), self, host.vm)
+
 
 @dataclass(frozen=True, kw_only=True)
 class ManagedProvider:
@@ -35,6 +39,34 @@ class ManagedProvider:
     @property
     def scope(self):
         return self.alias
+
+    def bind(self, host, api):
+        return Preinstalled(host.external_id)
+
+
+@dataclass(frozen=True)
+class Preinstalled:
+    external_id: str
+
+    def prepare(self, run, *, enroll, before_clone):
+        """The site supplies an existing machine and verifies its UUID during apply."""
+
+    def identity(self, *, running=False, expected=None):
+        return self.external_id
+
+    def initial_admission(self, expected, routes):
+        # Only the routing authority can distinguish a fresh member from maintenance.
+        states = [route.state() for route in routes]
+        if any(not state.active and state.initial is False for state in states):
+            return False
+        check(
+            all(state.active or state.initial for state in states),
+            "initial membership is unknown, use host-ctl in",
+        )
+        return True
+
+    def finish_admission(self, run, expected):
+        """The routing authority records admission and withdrawal directly."""
 
 
 def _text(value):

@@ -8,10 +8,10 @@ from functools import cache
 
 from . import containers, images
 from .errors import AuthenticationError, ConfigurationError, OperationError
-from .guests import Guest, machine_id
+from .guests import machine_id
 from .http import client
+from .lifecycle import ACTIONS, HostLifecycle
 from .proxmox import Proxmox
-from .recipes import ACTIONS, HostRecipe
 from .runner import Run
 from .targets import resolve
 
@@ -87,8 +87,10 @@ def running_uuid(settings, name):
     if not host.vm:
         raise ConfigurationError("expected a virtual machine")
     with ExitStack() as stack:
-        api = connect(stack, settings, provider, {})
-        config, state = Guest(api, provider.scope, host.vm).observe()
+        machine = provider.bind(
+            host, lambda alias: connect(stack, settings, settings.providers[alias], {})
+        )
+        config, state = machine.observe()
         if state != "running":
             raise OperationError("guest is not running")
         return machine_id(config)
@@ -107,19 +109,14 @@ def dispatch(command, args, settings, stack, values, emit):
             containers.stage(Run(emit=emit), api(config.alias), config.scope, ct)
             return
         config, host = settings.host(args.host)
-        services = resolve(settings.atlas, host, args.action)
+        routes = resolve(settings.atlas, host, args.action)
         emit(
             f"{args.action} {host.name} provider={config.alias} target={host.external_id}"
         )
-        recipe = HostRecipe(
-            Run(emit=emit),
-            config,
-            host,
-            services,
-            api(config.alias) if host.vm else None,
-            settings.atlas,
+        machine = config.bind(host, api)
+        HostLifecycle(Run(emit=emit), host, routes, machine, settings.atlas).execute(
+            args.action
         )
-        recipe.execute(args.action)
     else:
         images.execute(settings, args.action, args.name, api, emit)
 

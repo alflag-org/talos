@@ -6,7 +6,7 @@ from urllib.parse import quote, unquote
 from uuid import UUID
 
 from .cloud import VM, Template, identity
-from .errors import OperationError
+from .errors import OperationError, check
 from .proxmox import (
     boot_disk_mib,
     cpu_count,
@@ -15,11 +15,6 @@ from .proxmox import (
     positive,
     properties,
 )
-
-
-def check(condition, message):
-    if not condition:
-        raise OperationError(message)
 
 
 def task(api, node, path, method="POST", *, files=None, **data):
@@ -315,14 +310,22 @@ def inspect_target(api, scope, target):
 class Guest:
     """Handle bound to one validated allocation and its original cluster."""
 
-    def __init__(self, api, scope, allocation):
+    def __init__(self, api, provider, allocation):
         self.api = api
-        self.scope = scope
+        self.provider = provider
+        self.scope = provider.scope
         self.vm = allocation
         self.node = allocation.template.node
         self.path = f"/nodes/{self.node}/qemu/{allocation.vmid}"
 
-    def ensure(self, run, *, template, enroll, before_clone):
+    def identity(self, *, running=False, expected=None):
+        config, state = self.observe()
+        identity = self.incarnation(config)
+        check(not expected or identity == expected, "guest identity changed")
+        check(not running or state == "running", "guest is stopped, use host-ctl start")
+        return identity
+
+    def prepare(self, run, *, enroll, before_clone):
         api, vm, image = self.api, self.vm, self.vm.template
         root = f"/nodes/{self.node}"
         with run.step("placement.vm"):
@@ -342,7 +345,9 @@ class Guest:
         missing_image = not match(guests, image, self.node)
         before_clone()
         if missing_image:
-            template.create(run)
+            from .images import ImageRecipe
+
+            ImageRecipe(self.provider, image, api).create(run)
             with run.step("placement.revalidate"):
                 guests, present = inspect_target(api, self.scope, vm)
                 check(
@@ -396,6 +401,10 @@ class Guest:
         check(self.incarnation(config) == expected, "guest identity changed")
         return config, state
 
+    def initial_admission(self, expected, routes):
+        config, _ = self.current(expected)
+        return self.pending_admission(config)
+
     def pending_admission(self, config):
         return config["description"].strip() == enrolling(self.vm, config)
 
@@ -414,6 +423,12 @@ class Guest:
             result is None and not self.pending_admission(self.current(expected)[0]),
             "initial admission update was not confirmed",
         )
+
+    def start(self, run, require_detached):
+        config, state = self.observe()
+        if state == "stopped":
+            require_detached()
+            self.power(run, True, self.incarnation(config))
 
     def power(self, run, start, expected):
         wanted = "running" if start else "stopped"
@@ -435,7 +450,10 @@ class Guest:
             "unexpected guest power state after task",
         )
 
-    def deletion_id(self, observed, *, stopped=True):
+    def deletion_id(self, *, stopped=True, missing_ok=False):
+        observed = self.observe(missing_ok=missing_ok)
+        if observed is None:
+            return None
         config, state = observed
         check(not stopped or state == "stopped", "shutdown required before deletion")
         check(
@@ -450,7 +468,7 @@ class Guest:
 
     def delete(self, run, expected):
         check(
-            self.deletion_id(self.observe()) == expected,
+            self.deletion_id() == expected,
             "guest was replaced before deletion",
         )
         run.write(
