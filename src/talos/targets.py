@@ -1,6 +1,7 @@
 """Public site hooks and the fixed preflight for host actions."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -23,7 +24,7 @@ class Recipe(ABC):
     services: dict[str, Route | HAProxyBinding]
     on_create: Literal["standby", "serving"] = "standby"
     monitoring: str | None = None
-    lifecycle: str | None = None
+    lifecycle: str | Callable[[str, str, str, str], dict | None] | None = None
 
     @abstractmethod
     def configure(self, host: VerifiedHost) -> None:
@@ -60,11 +61,13 @@ def validate_recipe(host):
     policy = host.recipe
     if not isinstance(policy, Recipe) or not isinstance(policy.services, dict):
         raise ConfigurationError("declare explicit service bindings")
-    for adapter in (policy.monitoring, policy.lifecycle):
-        if adapter is not None:
-            command(adapter)
-    if policy.lifecycle and not host.vm:
-        raise ConfigurationError("VM lifecycle policy on a preinstalled machine")
+    if policy.monitoring is not None:
+        command(policy.monitoring)
+    if policy.lifecycle is not None:
+        if not host.vm:
+            raise ConfigurationError("VM lifecycle policy on a preinstalled machine")
+        if not callable(policy.lifecycle):
+            command(policy.lifecycle)
     if policy.on_create not in ("standby", "serving"):
         raise ConfigurationError("on_create must be standby or serving")
     if policy.on_create == "serving" and not policy.services:
@@ -92,14 +95,12 @@ def resolve(atlas, host, action):
     if action == "delete":
         if host.vm.external_scsi1:
             raise ConfigurationError("cannot delete a VM with an external volume")
-        if not policy.lifecycle:
-            raise ConfigurationError(
-                "deletion requires an allocation and backup policy"
-            )
+        if policy.lifecycle is None:
+            raise ConfigurationError("deletion requires an allocation policy")
     if not policy.services and action in ("in", "out"):
         raise ConfigurationError("recipe has no service bindings")
     commands = {b.command for b in policy.services.values() if isinstance(b, Route)}
-    if action in ("create", "delete") and policy.lifecycle:
+    if action in ("create", "delete") and isinstance(policy.lifecycle, str):
         commands.add(policy.lifecycle)
     if action in ("create", "in", "delete") and policy.monitoring:
         commands.add(policy.monitoring)

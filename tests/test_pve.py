@@ -689,9 +689,9 @@ def lifecycle_policy(allocated, monkeypatch):
             "demo/node1/110" if action in ("authorize", "reserve") else INCARNATION
         )
         pve.actions.append(action)
-        if action == "preserve":
+        if action == "begin-delete":
             assert 110 in pve.configs and not pve.running
-            pve.proof["state"] = "backed-up"
+            pve.proof["state"] = "deleting"
         if action == "release":
             assert 110 not in pve.configs
             pve.proof["state"] = "released"
@@ -716,6 +716,7 @@ def lifecycle_policy(allocated, monkeypatch):
         "wrong-cluster",
         "released",
         "unallocated",
+        "legacy-backup",
     ],
 )
 def test_delete_requires_authorized_current_guest(lifecycle_policy, reason):
@@ -737,6 +738,8 @@ def test_delete_requires_authorized_current_guest(lifecycle_policy, reason):
         del pve.proof["target"]
     elif reason == "recycled":
         pve.proof["target"] = "demo/node1/110/" + UUID[::-1]
+    elif reason == "legacy-backup":
+        pve.proof["state"] = "backed-up"
     elif reason == "released":
         pve.proof["state"] = "released"
     else:
@@ -745,8 +748,8 @@ def test_delete_requires_authorized_current_guest(lifecycle_policy, reason):
     assert not pve.writes and pve.running
 
 
-@pytest.mark.parametrize("reason", ["denied", "missing-backup", "replaced", "secret"])
-def test_deletion_verifies_backup_before_delete(
+@pytest.mark.parametrize("reason", ["denied", "unchanged", "replaced", "secret"])
+def test_deletion_requires_confirmed_intent_and_stable_guest(
     lifecycle_policy, reason, monkeypatch, capsys
 ):
     pve = lifecycle_policy
@@ -755,9 +758,9 @@ def test_deletion_verifies_backup_before_delete(
     def fail(*args, **kwargs):
         if args[2] == "authorize" and reason == "denied":
             raise OperationError("policy refused")
-        if args[2] == "verify-backup":
-            if reason == "missing-backup":
-                pve.proof["state"] = "bound"
+        if args[2] == "begin-delete":
+            if reason == "unchanged":
+                return json.dumps(pve.proof)
             elif reason == "replaced":
                 pve.configs[110]["smbios1"] = "uuid=" + UUID[::-1]
             elif reason == "secret":
@@ -788,16 +791,54 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
 
     monkeypatch.setattr(recipes, "invoke", interrupt)
     assert pve.run("delete", "worker") == 1
-    assert pve.actions == ["authorize", "preserve", "verify-backup"]
+    assert pve.actions == ["authorize", "begin-delete"]
     assert pve.run("delete", "worker") == 0
-    assert pve.actions[3:] == ["authorize", "verify-backup", "release"]
+    assert pve.actions[2:] == ["authorize", "release"]
     assert pve.run("delete", "worker") == 0
-    assert pve.actions[6:] == ["authorize"]
+    assert pve.actions[4:] == ["authorize"]
     assert cleanup == ["unregister", "unregister"]
     assert [method for method, _, _ in pve.writes] == ["POST", "DELETE"]
     assert pve.run("create", "worker") == 0
     assert pve.actions[-2:] == ["reserve", "bind"]
     assert pve.running
+
+
+def test_python_allocation_hook_retries_a_lost_delete_confirmation(pve):
+    actions = []
+    record = {"state": "absent", "target": None, "address": "192.0.2.10"}
+
+    def allocate(action, target, host, address):
+        assert host == "worker" and address == record["address"]
+        actions.append(action)
+        if action == "reserve":
+            assert target == "demo/node1/110" and 110 not in pve.configs
+        elif action == "bind":
+            assert pve.running and target == INCARNATION
+            record.update(state="bound", target=target)
+        elif action == "begin-delete":
+            assert target == record["target"] and not pve.running
+            if record["state"] == "bound":
+                record.update(state="deleting")
+                raise OperationError("confirmation lost")
+        elif action == "release":
+            assert 110 not in pve.configs and target == record["target"]
+            record.update(state="released")
+        return record
+
+    pve.policy["lifecycle"] = allocate
+    assert pve.run("create", "worker") == 0
+    assert pve.run("delete", "worker") == 1
+    assert 110 in pve.configs and not pve.running
+    assert pve.run("delete", "worker") == 0
+    assert actions == [
+        "reserve",
+        "bind",
+        "authorize",
+        "begin-delete",
+        "authorize",
+        "begin-delete",
+        "release",
+    ]
 
 
 def test_missing_guest_cannot_release_unverified_slot(lifecycle_policy):
@@ -892,7 +933,7 @@ def test_delete_drains_every_member_before_shutdown(web, lifecycle_policy, monke
     monkeypatch.setattr(pve, "write", checked_write)
     assert pve.run("delete", "worker") == 0
     assert pve.transitions[-2:] == [("withdraw", "api"), ("withdraw", "web")]
-    assert pve.actions == ["authorize", "preserve", "verify-backup", "release"]
+    assert pve.actions == ["authorize", "begin-delete", "release"]
 
 
 def test_monitoring_failure_blocks_all_admissions(web, monkeypatch):

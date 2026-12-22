@@ -46,14 +46,15 @@ condition. There are no runtime overrides.
 | `host-ctl stop worker01` | Shut down gracefully after every member has drained. |
 | `host-ctl in worker01` | Check readiness and admit all declared members. |
 | `host-ctl out worker01` | Withdraw all members and wait for outstanding work to finish. |
-| `host-ctl delete worker01` | Verify ownership, drain, shut down, preserve and verify a backup, delete the VM, unregister monitoring and release the allocation. |
+| `host-ctl delete worker01` | Verify ownership, drain, shut down, record deletion intent, delete the VM, unregister monitoring and release the allocation. |
 
 Use `create` again after a failed step. A running host is reconfigured in place.
 A stopped VM stays stopped. Repeating `create` preserves an intentional withdrawal.
 A preinstalled machine supports `create`, `in` and `out` only.
 
-Deletion requires independent allocation and backup evidence. The recipe remains
-in Git. A later `create` must reacquire the reservation and creates a fresh disk.
+Deletion requires independent allocation evidence. Arrange any required backups
+before invoking `delete`. Talos does not take or validate backups. The recipe
+remains in Git. A later `create` must reacquire the reservation and creates a fresh disk.
 It does not restore application data.
 
 See [Writing recipes](docs/recipes.md) for the contract and failure handling.

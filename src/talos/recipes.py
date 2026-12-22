@@ -29,7 +29,9 @@ class HostRecipe:
         self.atlas = atlas
         self.services = services
         self.guest = Guest(api, config.scope, host.vm) if host.vm else None
-        self.lifecycle = Lifecycle(atlas, host) if self.recipe.lifecycle else None
+        self.lifecycle = (
+            Lifecycle(atlas, host) if self.recipe.lifecycle is not None else None
+        )
 
     def execute(self, action):
         ACTIONS[action](self)
@@ -224,10 +226,10 @@ class HostRecipe:
                 if state in ("absent", "released"):
                     self.run.emit("UNCHANGED already absent")
                     return
-                check(state == "backed-up", "no recovery evidence for missing guest")
+                check(state == "deleting", "no pending deletion for missing guest")
             else:
                 check(
-                    state in ("bound", "backed-up")
+                    state in ("bound", "deleting")
                     and self.guest.deletion_id(observed, stopped=False) == identity,
                     "deletion denied for this guest incarnation",
                 )
@@ -240,19 +242,20 @@ class HostRecipe:
                     "guest changed during withdrawal",
                 )
             self.shutdown(identity)
-            with self.run.step("backup.preserve"):
+            with self.run.step("deletion.begin"):
                 self.require_detached()
                 check(
                     self.guest.deletion_id(self.guest.observe()) == identity,
-                    "guest changed before backup",
+                    "guest changed before deletion",
                 )
-                self.run.write(
-                    "preserve backup", self.lifecycle.call, "preserve", identity
+                # Only this transition permits cleanup after an interrupted delete.
+                _, state = self.run.write(
+                    "mark allocation for deletion",
+                    self.lifecycle.evidence,
+                    "begin-delete",
+                    identity,
                 )
-        with self.run.step("backup.verify"):
-            _, state = self.lifecycle.evidence("verify-backup", identity)
-            check(state == "backed-up", "verified backup required")
-        if observed is not None:
+                check(state == "deleting", "pending deletion was not confirmed")
             with self.run.step("infra.delete"):
                 self.require_detached()
                 self.guest.delete(self.run, identity)

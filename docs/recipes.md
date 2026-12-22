@@ -47,8 +47,8 @@ Declare all members in `services`. Use `{}` for a host without service bindings.
 `Route` selects an Atlas command. A local HTTP member uses
 `HAProxyBinding(socket=..., backend=..., server=..., port=..., health_path=...)`.
 The default `on_create="standby"` requires explicit admission. Choosing
-`"serving"` requires at least one member. Optional `monitoring` and VM
-`lifecycle` commands are checked against the catalog before provider access.
+`"serving"` requires at least one member. Atlas commands for `monitoring` and VM
+`lifecycle` are checked against the catalog before provider access.
 Adapters own their credentials and must never call the lifecycle recursively.
 
 ## Construction and retry
@@ -114,9 +114,12 @@ report the optional boolean `initial` for inactive members. Only a fresh, draine
 member can report true. Clear it on admission or explicit withdrawal. An unknown
 initial state blocks automatic admission. Use `standby` with HAProxy on hardware.
 
-## Allocation and backup policy
+## Allocation policy
 
-The site command receives `ACTION TARGET HOST ADDRESS`. The slot is
+Set `Recipe.lifecycle` to a Python callable `(action, target, host, address)`
+or an Atlas command name. Both receive four strings. Python hooks run under
+the calling process's lock and raise on failure. Commands receive the same
+arguments and must exit nonzero on failure. The slot is
 `CLUSTER/NODE/VMID`. The machine identity adds `/UUID`. Bind it to an
 independent allocation record. Never echo the supplied target as proof.
 Keep a reservation until cleanup succeeds. All writes must be idempotent.
@@ -125,22 +128,27 @@ Keep a reservation until cleanup succeeds. All writes must be idempotent.
 | --- | --- | --- |
 | `reserve` | Slot | Reserve the exact host and address. Reject conflicting ownership or incomplete cleanup. |
 | `bind` | Machine | Associate the verified UUID with this reservation. Reject unexpected replacement. |
-| `authorize` | Slot | Check deletion authority and backup prerequisites. Return independent allocation evidence before any withdrawal. |
-| `preserve` | Machine | Take or reuse a recoverable backup of the stopped VM. |
-| `verify-backup` | Machine | Verify the backup identity, freshness, integrity and recoverability. Return evidence in state `backed-up`. |
+| `authorize` | Slot | Read independent allocation evidence before any withdrawal. |
+| `begin-delete` | Machine | Mark the matching stopped machine as `deleting` and return the confirmed record. |
 | `release` | Machine | Release only the confirmed allocation after removal and monitoring cleanup. Return evidence in state `released`. |
 
-The evidence actions return exactly these fields on stdout.
+For `authorize`, `begin-delete` and `release`, return a dictionary with exactly
+these fields. Atlas commands print the corresponding JSON object to stdout.
 
 ```json
 {"target":"demo/node1/110/a7eca24d-bae0-43d7-ace1-612907371697","address":"192.0.2.10","state":"bound"}
 ```
 
-A live VM requires a matching `bound` or `backed-up` record. For a missing VM,
-only `backed-up` permits cleanup, after fresh backup verification. Return
+A live VM requires a matching `bound` or `deleting` record. For a missing VM,
+only `deleting` permits cleanup. A missing VM with a `bound` record requires
+investigation. Return
 `released` with the old identity for completed cleanup, or `absent` with a null
 target when no allocation exists. Both are no-ops only if the VM is absent.
 Reject stale or conflicting evidence and refuse reuse until release completes.
+
+Before upgrading from 0.3, resolve unfinished deletions and update command
+adapters to support `begin-delete`. Backup and restore procedures belong to
+the operator. Complete any required backups before requesting deletion.
 
 ## Image recipes
 
