@@ -11,7 +11,7 @@ from pathlib import Path
 from talos import Infrastructure, ProxmoxProvider, host_cli, image_cli
 
 
-def build():
+def build(action=None, host=None):
     provider = ProxmoxProvider(
         alias="proxmox",
         cluster="example-cluster",
@@ -28,7 +28,9 @@ lock = Path("/var/lib/atlas/daedalus.lock")
 
 Supply a `resolve_secrets(names)` function returning the requested name-to-value
 mapping. The CLI calls the builder after parsing arguments and taking the
-mutation lock. Keep provider definitions side-effect free. Resolve inventory in the builder. Use
+mutation lock. The host builder receives the action and host name so it can
+include a planned machine for its own creation only. The image builder receives
+no arguments. Keep provider definitions side-effect free. Use
 one stable lock path across all controller releases.
 
 ## Host operations

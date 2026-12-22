@@ -781,6 +781,14 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     pve = lifecycle_policy
     original = recipes.invoke
     cleanup = []
+    steps = []
+    pve.policy["lifecycle"] = Lifecycle(
+        delete=(
+            lambda host: steps.append("start"),
+            *Lifecycle.delete,
+            lambda host: steps.append("end"),
+        ),
+    )
 
     def interrupt(atlas, name, *args, **kwargs):
         if name == "watch" and args[0] == "unregister":
@@ -798,6 +806,7 @@ def test_delete_resumes_verified_cleanup_and_recreates_from_same_recipe(
     assert pve.run("delete", "worker") == 0
     assert pve.actions[4:] == ["authorize"]
     assert cleanup == ["unregister", "unregister"]
+    assert steps == ["start", "end"]
     assert [method for method, _, _ in pve.writes] == ["POST", "DELETE"]
     assert pve.run("create", "worker") == 0
     assert pve.actions[-2:] == ["reserve", "bind"]

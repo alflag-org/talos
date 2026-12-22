@@ -136,7 +136,10 @@ def main(command, build, *, lock, argv=None):
 
     try:
         with exclusive(lock, args.action != "status"), ExitStack() as stack:
-            dispatch(command, args, build(), stack, values, emit)
+            settings = (
+                build(args.action, args.host) if command == "host-ctl" else build()
+            )
+            dispatch(command, args, settings, stack, values, emit)
         return 0
     except OSError:
         emit("Error: configuration or lock unavailable", file=sys.stderr)
