@@ -182,6 +182,7 @@ def verify(api, target, image, *, creating=False):
         nic = properties(config.get("net0"))
         check(
             cpu_count(config) == target.cores
+            and (target.cpu_model is None or config.get("cpu") == target.cpu_model)
             and memory_mib(config) == target.memory_mib
             and size == target.disk_gib * 1024
             and "virtio" in nic
@@ -269,6 +270,8 @@ def clone(run, api, scope, vm, root, resume, enroll):
         "sshkeys": quote(vm.ssh_key, safe=""),
         "onboot": 1,
     }
+    if vm.cpu_model is not None:
+        data["cpu"] = vm.cpu_model
     with run.step("infra.cloud-init"):
         # A full clone can take minutes. Check new reservations before attaching its NIC.
         _, present = inspect_target(api, scope, vm)
