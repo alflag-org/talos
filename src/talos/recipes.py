@@ -1,8 +1,8 @@
 """Host operations compose verified steps. Only a new allocation can auto-admit."""
 
+from .allocation import Allocation
 from .guests import Guest, check
 from .images import ImageRecipe
-from .lifecycle import Lifecycle
 from .services import invoke
 from .targets import VerifiedHost
 
@@ -29,8 +29,8 @@ class HostRecipe:
         self.atlas = atlas
         self.services = services
         self.guest = Guest(api, config.scope, host.vm) if host.vm else None
-        self.lifecycle = (
-            Lifecycle(atlas, host) if self.recipe.lifecycle is not None else None
+        self.allocation = (
+            Allocation(atlas, host) if self.recipe.allocation is not None else None
         )
 
     def execute(self, action):
@@ -77,39 +77,64 @@ class HostRecipe:
     def before_clone(self):
         with self.run.step("placement.reserve"):
             self.require_detached()
-            if self.lifecycle:
+            if self.allocation:
                 self.run.write(
                     "reserve allocation",
-                    self.lifecycle.call,
+                    self.allocation.call,
                     "reserve",
                     self.host.external_id,
                 )
 
+    def ordered(self, action, *, resume_at=None):
+        steps = getattr(self.recipe.lifecycle, action)
+        start = steps.index(resume_at) if resume_at else 0
+        for index, step in enumerate(steps[start:], start):
+            if callable(step):
+                with self.run.step(f"site.{action.replace('_', '-')}.step-{index}"):
+                    self.run.write("run site step", step, self.host)
+            else:
+                yield step
+
     def create(self):
-        auto = self.recipe.on_create == "serving"
+        for step in self.ordered("create"):
+            match step:
+                case "prepare":
+                    identity = self.prepare()
+                case "apply":
+                    self.identity(running=True, expected=identity)
+                    self.configure(identity)
+                case "monitor":
+                    with self.run.step("placement.verify"):
+                        self.identity(running=True, expected=identity)
+                    self.monitoring("register", identity)
+                    self.monitoring("verify", identity)
+                case "initial_admission":
+                    self.finish_create(identity)
+
+    def prepare(self):
         if self.guest:
             self.guest.ensure(
                 self.run,
                 template=ImageRecipe(
                     self.config, self.host.vm.template, self.guest.api
                 ),
-                enroll=auto,
+                enroll=self.recipe.on_create == "serving",
                 before_clone=self.before_clone,
             )
         with self.run.step("placement.identity"):
             identity = self.identity(running=True)
-            if self.lifecycle:
-                self.run.write("bind allocation", self.lifecycle.call, "bind", identity)
-        self.configure(identity)
-        with self.run.step("placement.verify"):
-            self.identity(running=True, expected=identity)
-        self.monitoring("register", identity)
-        self.monitoring("verify", identity)
-        if auto:
+            if self.allocation:
+                self.run.write(
+                    "bind allocation", self.allocation.call, "bind", identity
+                )
+            return identity
+
+    def finish_create(self, identity):
+        if self.recipe.on_create == "serving":
             with self.run.step("traffic.initial"):
                 pending = self.initial_admission(identity)
             if pending:
-                self.admit(identity)
+                self.service_in(identity)
             else:
                 self.run.emit("UNCHANGED existing service membership")
         elif self.guest:
@@ -162,13 +187,15 @@ class HostRecipe:
             self.require_detached()
             self.guest.power(self.run, False, identity)
 
-    def service_in(self):
-        with self.run.step("placement.identity"):
-            identity = self.identity(running=True)
-        with self.run.step("application.verify"):
-            self.recipe.verify(self.verified_host(identity))
-        self.monitoring("verify", identity)
-        self.admit(identity)
+    def service_in(self, identity=None):
+        if identity is None:
+            with self.run.step("placement.identity"):
+                identity = self.identity(running=True)
+            with self.run.step("application.verify"):
+                self.recipe.verify(self.verified_host(identity))
+            self.monitoring("verify", identity)
+        for _ in self.ordered("service_in"):
+            self.admit(identity)
 
     def admit(self, identity):
         # Fail before the first write if any member is already known to be unready.
@@ -195,12 +222,15 @@ class HostRecipe:
             )
         self.close_admission(identity)
 
-    def service_out(self):
-        with self.run.step("placement.identity"):
-            identity = self.identity()
-        self.withdraw(identity)
-        with self.run.step("traffic.detached"):
-            self.require_detached()
+    def service_out(self, identity=None):
+        if identity is None:
+            with self.run.step("placement.identity"):
+                identity = self.identity()
+        for step in self.ordered("service_out"):
+            if step == "withdraw":
+                self.withdraw(identity)
+            else:
+                self.drain()
 
     def withdraw(self, identity):
         with self.run.step("traffic.preflight"):
@@ -214,14 +244,18 @@ class HostRecipe:
                 state = service.state()
                 if state.active or state.initial:
                     self.run.write("withdraw member", service.set_active, False)
+
+    def drain(self):
         for name, service in self.services.items():
             with self.run.step(f"traffic.{name}.drain"):
                 self.run.wait(lambda service=service: drained(service), 300)
+        with self.run.step("traffic.detached"):
+            self.require_detached()
 
     def delete(self):
         with self.run.step("deletion.authorize"):
             observed = self.guest.observe(missing_ok=True)
-            identity, state = self.lifecycle.evidence("authorize")
+            identity, state = self.allocation.evidence("authorize")
             if observed is None:
                 if state in ("absent", "released"):
                     self.run.emit("UNCHANGED already absent")
@@ -233,39 +267,52 @@ class HostRecipe:
                     and self.guest.deletion_id(observed, stopped=False) == identity,
                     "deletion denied for this guest incarnation",
                 )
-        if observed is not None:
-            self.withdraw(identity)
-            with self.run.step("deletion.revalidate"):
-                check(
-                    self.guest.deletion_id(self.guest.observe(), stopped=False)
-                    == identity,
-                    "guest changed during withdrawal",
-                )
-            self.shutdown(identity)
-            with self.run.step("deletion.begin"):
-                self.require_detached()
-                check(
-                    self.guest.deletion_id(self.guest.observe()) == identity,
-                    "guest changed before deletion",
-                )
-                # Only this transition permits cleanup after an interrupted delete.
-                _, state = self.run.write(
-                    "mark allocation for deletion",
-                    self.lifecycle.evidence,
-                    "begin-delete",
-                    identity,
-                )
-                check(state == "deleting", "pending deletion was not confirmed")
-            with self.run.step("infra.delete"):
-                self.require_detached()
-                self.guest.delete(self.run, identity)
+        # A missing guest with verified deletion intent can only resume cleanup.
+        resume = "release" if observed is None else None
+        for step in self.ordered("delete", resume_at=resume):
+            match step:
+                case "service_out":
+                    self.service_out(identity)
+                case "shutdown":
+                    with self.run.step("deletion.revalidate"):
+                        check(
+                            self.guest.deletion_id(self.guest.observe(), stopped=False)
+                            == identity,
+                            "guest changed during withdrawal",
+                        )
+                    self.shutdown(identity)
+                case "delete_vm":
+                    self.delete_vm(identity)
+                case "release":
+                    self.release(identity)
+
+    def delete_vm(self, identity):
+        with self.run.step("deletion.begin"):
+            self.require_detached()
+            check(
+                self.guest.deletion_id(self.guest.observe()) == identity,
+                "guest changed before deletion",
+            )
+            # Only this transition permits cleanup after an interrupted delete.
+            _, state = self.run.write(
+                "mark allocation for deletion",
+                self.allocation.evidence,
+                "begin-delete",
+                identity,
+            )
+            check(state == "deleting", "pending deletion was not confirmed")
+        with self.run.step("infra.delete"):
+            self.require_detached()
+            self.guest.delete(self.run, identity)
+
+    def release(self, identity):
         with self.run.step("deletion.absent"):
             self.require_absent()
         self.monitoring("unregister", identity)
         with self.run.step("allocation.release"):
             self.require_absent()
             _, state = self.run.write(
-                "release allocation", self.lifecycle.evidence, "release", identity
+                "release allocation", self.allocation.evidence, "release", identity
             )
             check(state == "released", "release was not confirmed")
 

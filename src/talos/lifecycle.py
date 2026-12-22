@@ -1,54 +1,28 @@
-"""Site-owned allocation evidence, independent of the live PVE guest."""
+"""Ordered host operations. Site steps may surround, but never replace, safety gates."""
 
-import json
-from uuid import UUID
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from .errors import OperationError
-from .services import invoke
+from .errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from .targets import Target
+
+type Steps = tuple[str | Callable[["Target"], None], ...]
 
 
+@dataclass(frozen=True, kw_only=True)
 class Lifecycle:
-    def __init__(self, atlas, host):
-        self.atlas = atlas
-        self.host = host
+    create: Steps = ("prepare", "apply", "monitor", "initial_admission")
+    service_in: Steps = ("admit",)
+    service_out: Steps = ("withdraw", "drain")
+    delete: Steps = ("service_out", "shutdown", "delete_vm", "release")
 
-    def call(self, action, identity, *, capture=False):
-        adapter = self.host.recipe.lifecycle
-        args = (action, identity, self.host.name, self.host.address)
-        if callable(adapter):
-            return adapter(*args)
-        raw = invoke(self.atlas, adapter, *args, timeout=3600, capture=capture)
-        if capture:
-            try:
-                return json.loads(raw)
-            except (TypeError, ValueError):
-                raise OperationError("invalid allocation evidence") from None
-
-    def evidence(self, action, expected=None):
-        """Never authorize removal using only the ID reported by the guest itself."""
-        data = self.call(action, expected or self.host.external_id, capture=True)
-        try:
-            if not isinstance(data, dict) or set(data) != {
-                "target",
-                "address",
-                "state",
-            }:
-                raise ValueError
-            target, state = data["target"], data["state"]
-            if data["address"] != self.host.address or (
-                expected and target != expected
-            ):
-                raise ValueError
-            if state == "absent" and target is None:
-                return None, state
-            slot, uid = target.rsplit("/", 1)
-            if (
-                slot != self.host.external_id
-                or not UUID(uid).int
-                or str(UUID(uid)) != uid
-                or state not in ("bound", "deleting", "released")
-            ):
-                raise ValueError
-            return target, state
-        except (AttributeError, TypeError, ValueError):
-            raise OperationError("invalid allocation evidence") from None
+    def __post_init__(self):
+        for action in ("create", "service_in", "service_out", "delete"):
+            steps = getattr(self, action)
+            if not isinstance(steps, tuple) or tuple(
+                step for step in steps if not callable(step)
+            ) != getattr(Lifecycle, action):
+                raise ConfigurationError(f"keep required {action} steps in order")
