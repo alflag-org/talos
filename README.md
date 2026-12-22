@@ -31,7 +31,7 @@ mapping. The CLI calls the builder after parsing arguments and taking the
 mutation lock. The host builder receives the action and host name so it can
 include a planned machine for its own creation only. The image builder receives
 no arguments. Keep provider definitions side-effect free. Use
-one stable lock path across all controller releases.
+one stable lock path across controller updates.
 
 ## Host operations
 
@@ -87,10 +87,27 @@ storage. Image deletion requires full storage visibility and template removal.
 
 Use a single controller and coordinate external writers. The local lock does not serialize changes from the UI, other controllers or a different lock path. Inspect Proxmox tasks before retrying an uncertain operation. A verified offline clone with the original initialization marker can resume. A configured but stopped guest requires an explicit `host-ctl start HOST`. Retained imports and conflicting guests require inspection.
 
+## Update a controller checkout
+
+[Daedalus controller setup](https://github.com/alflag-org/daedalus/blob/master/playbooks/operations/deploy-controller.yml)
+installs Talos in editable mode. Python loads the library directly from
+`/opt/talos/src`. Between operations, update the checkout as its owner.
+
+```sh
+cd /opt/talos
+git pull
+```
+
+The next command loads the updated code. If a change also requires a new
+Daedalus revision, update both checkouts before running commands. Refresh
+the controller environment after dependency or package layout changes.
+Use `git rev-parse HEAD` to identify the checkout. The installed package
+version describes the last installation.
+
 ## Development
 
-Build from a Git checkout or a generated source distribution. Package versions
-come from Git metadata. Pin the full commit when installing from Git.
+Build from a Git checkout or a generated source distribution. The setup task
+installs the development checkout in editable mode.
 
 ```sh
 mise run setup
