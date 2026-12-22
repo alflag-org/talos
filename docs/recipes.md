@@ -4,6 +4,10 @@ A site declares each host once as a `Host(machine, recipe)`. Give a
 `ProxmoxProvider` its templates and VM hosts. A `ManagedProvider` accepts
 only preinstalled machines with independently verified SMBIOS UUIDs.
 
+Set `VM.cpu_model` when guest software requires a particular Proxmox CPU
+model such as `x86-64-v3`. The model becomes part of the allocation identity
+and must match on reuse. Omit it to inherit the template setting.
+
 For a tagged guest interface, set `VM.vlan_id` to the access VLAN on a
 VLAN-aware bridge. Omit it for an untagged interface or a VNet that already
 selects the network. The tag is part of the guest identity.

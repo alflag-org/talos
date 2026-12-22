@@ -45,15 +45,17 @@ class VM:
     ssh_key: str
     external_scsi1: str | None = None
     vlan_id: int | None = None
+    cpu_model: str | None = None
 
 
 def identity(target):
     allocation = asdict(target)
     # An externally attached volume can be declared after the original clone.
     allocation.pop("external_scsi1", None)
-    # Preserve the ownership marker of existing untagged guests.
-    if allocation.get("vlan_id") is None:
-        allocation.pop("vlan_id", None)
+    # Optional settings must not change existing ownership markers.
+    for key in ("vlan_id", "cpu_model"):
+        if allocation.get(key) is None:
+            allocation.pop(key, None)
     payload = json.dumps(allocation, sort_keys=True).encode()
     return "talos-" + hashlib.sha256(payload).hexdigest()
 
@@ -112,6 +114,8 @@ def validate_vm(vm, templates):
     number(vm.memory_mib, 1024, 1048576, "memory_mib")
     number(vm.disk_gib, 5, 65536, "disk_gib")
     validate_network(vm)
+    if vm.cpu_model is not None:
+        label(vm.cpu_model, "cpu_model")
     if vm.external_scsi1 is not None:
         label(
             vm.external_scsi1,

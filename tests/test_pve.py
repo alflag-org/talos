@@ -330,6 +330,16 @@ def test_site_receives_verified_machine_and_manual_audit_uses_provider_token(
         running_uuid(environment.build(), "worker")
 
 
+def test_explicit_cpu_model_must_match_before_reusing_a_guest(pve):
+    pve.vms["worker"]["cpu_model"] = "x86-64-v3"
+    assert pve.run("create", "worker") == 0
+    assert pve.configs[110]["cpu"] == "x86-64-v3"
+    writes = list(pve.writes)
+    pve.configs[110]["cpu"] = "kvm64"
+    assert pve.run("create", "worker") == 1
+    assert pve.writes == writes
+
+
 def test_tag_requires_vlan_aware_bridge_and_must_match_on_repeat(pve):
     pve.vms["worker"]["vlan_id"] = 120
     assert pve.run("create", "worker") == 1
@@ -404,6 +414,7 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
     [
         ("vmid", 9000),
         ("cores", True),
+        ("cpu_model", "x86-64-v3,flags=+aes"),
         ("disk_gib", -1),
         ("external_scsi1", ""),
         ("external_scsi1", "fast:vm-110-disk-1,size=100G"),
