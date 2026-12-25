@@ -238,4 +238,24 @@ hook to reserve the slot before creation and bind it after boot. On retry,
 `resume` must verify the reservation before Talos can start a stopped container.
 Raise OperationError on any ownership mismatch. Without a MAC the allocation
 is only eligible for `stage`. Neither path provisions services or accepts
-an SSH host key. Container power operations and removal are outside this API.
+an SSH host key. See the registered container operations below.
+
+### Registered container operations
+
+For `status`, `start` and `stop`, supply the selected `RegisteredContainer`
+in the provider's containers. Derive its address, MAC, node and storage
+from reviewed inventory independently of template availability. Talos
+checks the live unprivileged Fedora guest, network, Talos marker, root
+volume and pending changes. The site's `power` callback must revalidate
+registration immediately before a change. Stop uses graceful shutdown
+with forced termination disabled. Service withdrawal remains a separate
+operator responsibility.
+
+For `delete`, supply the original `Container` and independently verify
+the binding in the site's allocation callback. `authorize` must return
+`bound` or `deleting`. The container must be stopped with the original
+configuration, a single dedicated root disk, and no snapshots or protection.
+The site must durably record `begin-delete` before removal and retain that
+intent until `release` finishes. Retry a lost response with the same inputs.
+A missing guest can only be released with a recorded deletion and confirmed
+absence of its volumes. The shared template is retained.

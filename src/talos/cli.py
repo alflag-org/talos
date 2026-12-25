@@ -60,7 +60,7 @@ def token_names(provider):
 def arguments(command, argv, resolver=None):
     parser = argparse.ArgumentParser(prog=command, allow_abbrev=False)
     if command == "host-ctl":
-        parser.add_argument("action", choices=(*ACTIONS, "stage"))
+        parser.add_argument("action", choices=(*ACTIONS, "stage", "status"))
         parser.add_argument("host", metavar="HOST")
     elif command == "image-ctl":
         parser.set_defaults(name=None)
@@ -107,12 +107,24 @@ def dispatch(command, args, settings, stack, values, emit):
         return connect(stack, settings, settings.providers[provider], values)
 
     if command == "host-ctl":
-        if args.action == "stage" or (
-            args.action == "create" and args.host in settings.containers
-        ):
+        if args.action in ("stage", "status") or args.host in settings.containers:
             if args.host not in settings.containers:
-                raise ConfigurationError("expected a staging container")
+                raise ConfigurationError("expected a container")
             config, ct = settings.containers[args.host]
+            if isinstance(ct, containers.RegisteredContainer):
+                if args.action not in ("status", "start", "stop"):
+                    raise ConfigurationError(
+                        "expected a registered container power action"
+                    )
+                containers.operate(
+                    Run(emit=emit), api(config.alias), config, ct, args.action
+                )
+                return
+            if args.action == "delete" and ct.mac:
+                containers.delete(Run(emit=emit), api(config.alias), config, ct)
+                return
+            if args.action not in ("stage", "create"):
+                raise ConfigurationError("expected a registered container")
             if (args.action == "create") != bool(ct.mac):
                 raise ConfigurationError("incorrect action for container allocation")
             if ct.image:

@@ -43,6 +43,9 @@ condition. There are no runtime overrides.
 | Command | Effect |
 | --- | --- |
 | `host-ctl create resolver01` | Reserve a planned LXC, boot it from a published image with autostart enabled and bind its verified MAC and address. Verify SSH trust separately. |
+| `host-ctl status resolver01` | Inspect the registered LXC identity, power state and root volume as JSON. |
+| `host-ctl start resolver01` / `host-ctl stop resolver01` | Start or gracefully shut down a registered LXC. |
+| `host-ctl delete resolver01` | Retire a stopped LXC with verified creation and allocation records. |
 | `host-ctl stage resolver-next` | Boot a fresh unprivileged Fedora LXC with nesting enabled from a prepared container image. Leaves autostart off. Verify the SSH host key before configuration. |
 | `host-ctl create worker01` | Prepare a missing template and VM, run the site recipe, register monitoring and follow the initial admission policy. |
 | `host-ctl start worker01` | Start a stopped VM without admitting traffic. |

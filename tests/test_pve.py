@@ -18,6 +18,7 @@ from talos import (
     Host,
     ProxmoxProvider,
     Recipe,
+    RegisteredContainer,
     Route,
     Template,
     VerifiedHost,
@@ -48,6 +49,7 @@ class Cluster:
         self.containers = ()
         self.container_images = ()
         self.allocation_steps = []
+        self.binding = "bound"
         self.archives = []
         self.images = {
             "fc45": dict(
@@ -92,6 +94,15 @@ class Cluster:
         self.secrets = []
         self.available = 100 * 1024**3
         self.vlan_aware = False
+
+    def allocate_container(self, step, ct):
+        self.allocation_steps.append(step)
+        if step == "begin-delete":
+            self.binding = "deleting"
+        if step == "release":
+            assert not self.volumes
+            self.binding = "released"
+        return self.binding
 
     def handler(self, req):
         self.requests.append(req)
@@ -158,6 +169,8 @@ class Cluster:
                 },
             ]
         if path.endswith("/content"):
+            if "vmid" in params:
+                return [r for r in self.volumes if r["vmid"] == int(params["vmid"])]
             if params["content"] == "vztmpl":
                 return self.archives
             return self.imports if params["content"] == "import" else self.volumes
@@ -196,11 +209,13 @@ class Cluster:
                 cores=int(data["cores"]),
                 memory=int(data["memory"]),
                 unprivileged=int(data["unprivileged"]),
+                digest="container-digest",
                 rootfs=f"fast:vm-{vmid}-disk-0,size=16G",
                 net0=data["net0"]
                 if "hwaddr=" in data["net0"]
                 else data["net0"] + ",hwaddr=AA:BB:CC:DD:EE:FF",
             )
+            self.volumes.append(dict(vmid=vmid, volid=f"fast:vm-{vmid}-disk-0"))
         elif path.endswith("/download-url"):
             self.imports.append(
                 {
@@ -256,7 +271,7 @@ class Cluster:
         elif path.endswith("/status/shutdown"):
             assert data["forceStop"] == "0"
             self.running = False
-        elif "/qemu/" in path and path.split("/")[-1].isdigit():
+        elif ("/qemu/" in path or "/lxc/" in path) and path.split("/")[-1].isdigit():
             vmid = int(path.split("/")[-1])
             assert not self.running or vmid != 110
             assert data == {"purge": "0", "destroy-unreferenced-disks": "0"}
@@ -301,9 +316,7 @@ def pve(environment, monkeypatch):
                 hosts=hosts,
                 containers=cluster.containers,
                 container_images=cluster.container_images,
-                container_allocation=lambda step, ct: cluster.allocation_steps.append(
-                    step
-                ),
+                container_allocation=cluster.allocate_container,
             ),
             *cluster.extra,
         ]
@@ -1563,3 +1576,89 @@ def test_generation_date():
     assert image_name(45, "vm", "20261225211203") == "fedora-45-vm-amd64-20261225211203"
     with pytest.raises(ConfigurationError):
         image_name(45, "lxc", "20260230000000")
+
+
+@pytest.fixture
+def created(shared):
+    assert shared.run("image-ctl", "create", shared.container_images[0].name) == 0
+    assert shared.run("create", "resolver") == 0
+    shared.writes.clear()
+    shared.allocation_steps.clear()
+    return shared
+
+
+def registered(ct):
+    return RegisteredContainer(
+        **{
+            k: getattr(ct, k)
+            for k in (
+                "name",
+                "node",
+                "vmid",
+                "address",
+                "mac",
+                "bridge",
+                "vlan_id",
+                "storage",
+            )
+        }
+    )
+
+
+def test_registered_power_without_template_or_plan(created, capsys):
+    ct = registered(created.containers[0])
+    created.containers = (ct,)
+    created.container_images = ()
+    capsys.readouterr()
+    assert created.run("status", "resolver") == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "running"
+    assert created.run("delete", "resolver") == 2
+    assert created.run("create", "resolver") == 2
+    assert created.run("start", "resolver") == 0
+    assert not created.writes
+    for action in ("stop", "stop", "start", "start"):
+        assert created.run(action, "resolver") == 0
+    assert created.allocation_steps == ["power", "power"]
+    assert [r[1].split("/")[-1] for r in created.writes] == ["shutdown", "start"]
+    assert created.writes[0][2]["forceStop"] == "0"
+
+
+def test_incorrect_registration_and_pending_change_refuse_stop(created):
+    ct = registered(created.containers[0])
+    created.containers = (replace(ct, mac="bc:24:11:aa:bb:cc"),)
+    assert created.run("stop", "resolver") == 1
+    created.containers = (ct,)
+    created.configs[110]["tags"] = "deprecated"
+    assert created.run("stop", "resolver") == 1
+    del created.configs[110]["tags"]
+    created.pending = [{"key": "rootfs", "pending": "untrusted"}]
+    assert created.run("stop", "resolver") == 1
+    assert not created.writes
+
+
+def test_retire_only_offline_owned_container(created):
+    assert created.run("delete", "resolver") == 1
+    created.running = False
+    created.snapshots.append({"name": "keep"})
+    assert created.run("delete", "resolver") == 1
+    created.snapshots.pop()
+    created.volumes.append(dict(vmid=110, volid="fast:other"))
+    assert created.run("delete", "resolver") == 1
+    created.volumes.pop()
+    created.configs[110]["protection"] = 1
+    assert created.run("delete", "resolver") == 1
+    del created.configs[110]["protection"]
+    assert not created.writes and created.binding == "bound"
+    assert created.run("delete", "resolver") == 0
+    assert created.binding == "released" and created.archives
+    assert len(created.writes) == 1
+
+
+def test_missing_container_requires_retirement_record(created):
+    created.rows = [r for r in created.rows if r.get("vmid") != 110]
+    assert created.run("delete", "resolver") == 1
+    created.binding = "deleting"
+    assert created.run("delete", "resolver") == 1
+    created.volumes.clear()
+    assert created.run("delete", "resolver") == 0
+    assert not created.writes and created.binding == "released"
