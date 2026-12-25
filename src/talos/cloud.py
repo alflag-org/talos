@@ -5,9 +5,21 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from ipaddress import IPv4Address, IPv4Interface
 
 from .errors import ConfigurationError
+
+
+def image_name(release, platform, generation):
+    number(release, 40, 999, "release")
+    require(platform in ("vm", "lxc"), "image platform")
+    label(generation, "UTC image generation", r"[0-9]{14}")
+    try:
+        datetime.strptime(generation, "%Y%m%d%H%M%S")
+    except ValueError:
+        raise ConfigurationError("invalid UTC image generation") from None
+    return f"fedora-{release}-{platform}-amd64-{generation}"
 
 
 @dataclass(frozen=True)
@@ -73,7 +85,7 @@ def identity(target):
     # Tuning the same disk must not reassign the VM or change its ownership marker.
     allocation.pop("boot_disk", None)
     # Optional settings must not change existing ownership markers.
-    for key in ("vlan_id", "cpu_model"):
+    for key in ("vlan_id", "cpu_model", "mac", "image"):
         if allocation.get(key) is None:
             allocation.pop(key, None)
     payload = json.dumps(allocation, sort_keys=True).encode()

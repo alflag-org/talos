@@ -1,5 +1,6 @@
 """Validate Python definitions before requesting credentials or contacting providers."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -7,6 +8,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from .cloud import Template, label, number, require, validate_template, validate_vm
+from .container_images import ContainerTemplate
 from .containers import Container
 from .errors import ConfigurationError, check
 from .guests import Guest
@@ -21,6 +23,8 @@ class ProxmoxProvider:
     tls_server_name: str | None = None
     templates: tuple[Template, ...] = ()
     containers: tuple[Container, ...] = ()
+    container_images: tuple[ContainerTemplate, ...] = ()
+    container_allocation: Callable | None = None
     hosts: tuple[Host, ...] = ()
 
     @property
@@ -118,6 +122,23 @@ def _validate_provider(provider):
         and all(isinstance(c, Container) for c in provider.containers),
         "containers",
     )
+    require(
+        isinstance(provider.container_images, tuple)
+        and all(isinstance(i, ContainerTemplate) for i in provider.container_images),
+        "container images",
+    )
+    for ct in provider.containers:
+        if ct.image:
+            require(
+                any(
+                    (i.name, i.node, i.storage)
+                    == (ct.image, ct.node, ct.template_storage)
+                    for i in provider.container_images
+                ),
+                "container image placement",
+            )
+        if ct.mac:
+            require(callable(provider.container_allocation), "container allocation")
     resources = (
         *provider.containers,
         *provider.templates,
@@ -127,7 +148,11 @@ def _validate_provider(provider):
         label(item.name, "name", r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
         number(item.vmid, 100, 999999999, "vmid")
     require(len({item.vmid for item in resources}) == len(resources), "duplicate VMID")
-    require(len({item.name for item in resources}) == len(resources), "duplicate name")
+    require(
+        len({item.name for item in (*resources, *provider.container_images)})
+        == len(resources) + len(provider.container_images),
+        "duplicate name",
+    )
 
 
 class Infrastructure:
@@ -166,8 +191,13 @@ class Infrastructure:
                     require(ip not in addresses, "duplicate address")
                     addresses.add(ip)
                     self.containers[ct.name] = provider, ct
-                for image in provider.templates:
-                    generation = image.release, image.build, image.sha256
+                for image in (*provider.templates, *provider.container_images):
+                    generation = (
+                        image.release,
+                        image.build,
+                        image.sha256,
+                        getattr(image, "recipe_sha256", None),
+                    )
                     require(
                         generations.setdefault(image.name, generation) == generation,
                         "one image name must identify one generation",
