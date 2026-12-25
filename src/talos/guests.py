@@ -77,6 +77,11 @@ def check_conflicts(api, guests, target, volumes=()):
                     and any(v in value for v in volumes)
                 ):
                     consumers.add(f"{kind}:{vmid}")
+                if getattr(target, "mac", None) and re.fullmatch(r"net\d+", key):
+                    check(
+                        target.mac not in value.lower(),
+                        "container MAC already assigned",
+                    )
                 if address and re.fullmatch(r"(?:ipconfig|net)\d+", key):
                     ip = properties(value).get("ip", "").split("/")[0]
                     check(

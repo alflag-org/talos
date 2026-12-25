@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import json
 import sys
 from contextlib import ExitStack, contextmanager
 from functools import cache
@@ -56,7 +57,7 @@ def token_names(provider):
     return [f"{provider}.api_token_{field}" for field in ("id", "secret")]
 
 
-def arguments(command, argv):
+def arguments(command, argv, resolver=None):
     parser = argparse.ArgumentParser(prog=command, allow_abbrev=False)
     if command == "host-ctl":
         parser.add_argument("action", choices=(*ACTIONS, "stage"))
@@ -64,6 +65,10 @@ def arguments(command, argv):
     elif command == "image-ctl":
         parser.set_defaults(name=None)
         actions = parser.add_subparsers(dest="action", required=True)
+        if resolver:
+            actions.add_parser(
+                "resolve", help="print generation inputs without publishing"
+            ).add_argument("name", metavar="FAMILY")
         actions.add_parser("status", help="list image placements and consumers")
         for verb in ("create", "delete"):
             actions.add_parser(verb).add_argument("name", metavar="IMAGE")
@@ -102,11 +107,18 @@ def dispatch(command, args, settings, stack, values, emit):
         return connect(stack, settings, settings.providers[provider], values)
 
     if command == "host-ctl":
-        if args.action == "stage":
+        if args.action == "stage" or (
+            args.action == "create" and args.host in settings.containers
+        ):
             if args.host not in settings.containers:
                 raise ConfigurationError("expected a staging container")
             config, ct = settings.containers[args.host]
-            containers.stage(Run(emit=emit), api(config.alias), config.scope, ct)
+            if (args.action == "create") != bool(ct.mac):
+                raise ConfigurationError("incorrect action for container allocation")
+            if ct.image:
+                containers.create(Run(emit=emit), api(config.alias), config, ct)
+            else:
+                containers.stage(Run(emit=emit), api(config.alias), config.scope, ct)
             return
         config, host = settings.host(args.host)
         routes = resolve(settings.atlas, host, args.action)
@@ -121,8 +133,8 @@ def dispatch(command, args, settings, stack, values, emit):
         images.execute(settings, args.action, args.name, api, emit)
 
 
-def main(command, build, *, lock, argv=None):
-    args = arguments(command, argv)
+def main(command, build, *, lock, argv=None, resolver=None):
+    args = arguments(command, argv, resolver)
     values = {}
 
     def emit(message, file=None):
@@ -132,6 +144,9 @@ def main(command, build, *, lock, argv=None):
         print(message, file=file)
 
     try:
+        if args.action == "resolve":
+            emit(json.dumps(resolver(args.name), sort_keys=True))
+            return 0
         with exclusive(lock, args.action != "status"), ExitStack() as stack:
             settings = (
                 build(args.action, args.host) if command == "host-ctl" else build()
@@ -156,5 +171,5 @@ def host_cli(build, *, lock, argv=None):
     return main("host-ctl", build, lock=lock, argv=argv)
 
 
-def image_cli(build, *, lock, argv=None):
-    return main("image-ctl", build, lock=lock, argv=argv)
+def image_cli(build, *, lock, argv=None, resolver=None):
+    return main("image-ctl", build, lock=lock, argv=argv, resolver=resolver)

@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from .cloud import identity
 from .config import ProxmoxProvider
+from .container_images import ContainerImageRecipe, ContainerTemplate
 from .errors import AuthenticationError, ConfigurationError, OperationError, check
 from .guests import (
     capacity,
@@ -272,6 +273,16 @@ def placements(settings, name):
     for provider in settings.providers.values():
         if not isinstance(provider, ProxmoxProvider):
             continue
+        for image in provider.container_images:
+            if name is None or image.name == name:
+                found = True
+                yield (
+                    provider,
+                    image,
+                    sorted(
+                        ct.name for ct in provider.containers if ct.image == image.name
+                    ),
+                )
         for image in provider.templates:
             if name is None or image.name == name:
                 found = True
@@ -289,7 +300,12 @@ def execute(settings, action, name, api, emit):
     targets = list(placements(settings, name))
     if action == "delete" and any(consumers for _, _, consumers in targets):
         raise OperationError("image is referenced by a host recipe")
-    recipes = [ImageRecipe(p, i, api(p.alias), c) for p, i, c in targets]
+    recipes = [
+        (ContainerImageRecipe if isinstance(i, ContainerTemplate) else ImageRecipe)(
+            p, i, api(p.alias), c
+        )
+        for p, i, c in targets
+    ]
     if action == "status":
         results = []
         failed = False
@@ -302,7 +318,11 @@ def execute(settings, action, name, api, emit):
                 failed = True
             results.append(
                 {
-                    **asdict(recipe.image),
+                    **(
+                        recipe.image.definition
+                        if isinstance(recipe.image, ContainerTemplate)
+                        else asdict(recipe.image)
+                    ),
                     "provider": recipe.provider.alias,
                     "cluster": recipe.provider.scope,
                     "hosts": recipe.consumers,

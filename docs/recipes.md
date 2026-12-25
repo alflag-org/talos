@@ -212,3 +212,30 @@ linked volumes and guest references block deletion. Talos checks the template
 again after removing the verified import and confirms absence after deletion.
 A missing placement needs no writes. A failed placement can leave earlier
 changes in place. Inspect the reported state and rerun the same command.
+
+### Shared Fedora container images
+
+Use `image_name(release, platform, generation)` for new VM and LXC names.
+Choose the UTC timestamp once as YYYYMMDDHHMMSS and keep it fixed across
+retries. Existing VM ownership markers include their original names.
+
+Declare each `ContainerTemplate` in the provider's `container_images`. The
+site supplies a pinned distribution build and recipe digest. Its
+`prepare(image, archive)` callback must verify both inputs and write a new
+gzip archive at the requested path. Sites can supply an optional
+`image_cli` resolver for `image-ctl resolve FAMILY` to print candidate inputs.
+
+Publish with `image-ctl create IMAGE` before creating containers. Talos submits
+the archive SHA-256 for Proxmox to verify on upload. Keep the controller's
+`state_dir` across releases. Later checks compare the receipt with the
+placement and the storage listing's size and ctime. The API cannot attest
+the current contents. A missing receipt or changed volume requires inspection.
+Deleting a template leaves independent container root filesystems intact.
+
+Set `Container.image` to the published name. With a reviewed local unicast
+MAC, `host-ctl create` calls the provider's `container_allocation(action, ct)`
+hook to reserve the slot before creation and bind it after boot. On retry,
+`resume` must verify the reservation before Talos can start a stopped container.
+Raise OperationError on any ownership mismatch. Without a MAC the allocation
+is only eligible for `stage`. Neither path provisions services or accepts
+an SSH host key. Container power operations and removal are outside this API.

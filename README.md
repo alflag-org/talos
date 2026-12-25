@@ -42,7 +42,8 @@ condition. There are no runtime overrides.
 
 | Command | Effect |
 | --- | --- |
-| `host-ctl stage resolver-next` | Boot a fresh unprivileged Fedora LXC with nesting enabled from a local SHA-256 pinned archive. Leaves autostart off. Verify the SSH host key before configuration. |
+| `host-ctl create resolver01` | Reserve a planned LXC, boot it from a published image with autostart enabled and bind its verified MAC and address. Verify SSH trust separately. |
+| `host-ctl stage resolver-next` | Boot a fresh unprivileged Fedora LXC with nesting enabled from a prepared container image. Leaves autostart off. Verify the SSH host key before configuration. |
 | `host-ctl create worker01` | Prepare a missing template and VM, run the site recipe, register monitoring and follow the initial admission policy. |
 | `host-ctl start worker01` | Start a stopped VM without admitting traffic. |
 | `host-ctl stop worker01` | Shut down gracefully after every member has drained. |
@@ -67,11 +68,11 @@ arguments, configuration or credentials.
 | Command | Effect |
 | --- | --- |
 | `image-ctl status` | List declared image generations, placements, references and observed state. |
-| `image-ctl create fedora-45-1-4` | Prepare that generation on every declared provider. |
-| `image-ctl delete fedora-45-1-4` | Remove that generation only after all placements pass ownership and dependency checks. |
+| `image-ctl create fedora-45-lxc-amd64-20261225211203` | Prepare that generation on every declared provider. |
+| `image-ctl delete fedora-45-lxc-amd64-20261225211203` | Remove that generation only after all placements pass ownership and dependency checks. |
 
 `image-ctl status` prints a JSON array. A deployment without image placements
-returns `[]`. A host build prepares only its own placement. Deleting a host
+returns `[]`. A VM build prepares only its own placement. Deleting a host
 always retains the image. See [image recipes](docs/recipes.md#image-recipes)
 for upgrade and deletion rules.
 

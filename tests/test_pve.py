@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+from dataclasses import replace
 from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -11,7 +12,9 @@ import pytest
 from talos import (
     VM,
     BootDisk,
+    ConfigurationError,
     Container,
+    ContainerTemplate,
     Host,
     ProxmoxProvider,
     Recipe,
@@ -21,6 +24,7 @@ from talos import (
     allocation,
     cli,
     guests,
+    image_name,
     lifecycle,
     running_uuid,
 )
@@ -42,6 +46,9 @@ INCARNATION = "demo/node1/110/" + UUID
 class Cluster:
     def __init__(self):
         self.containers = ()
+        self.container_images = ()
+        self.allocation_steps = []
+        self.archives = []
         self.images = {
             "fc45": dict(
                 node="node1",
@@ -106,6 +113,15 @@ class Cluster:
                     for part in parts
                 }
                 assert form["filename"] == "rootfs"
+                if self.container_images:
+                    self.archives.append(
+                        dict(
+                            volid="local:vztmpl/"
+                            + next(p.get_filename() for p in parts if p.get_filename()),
+                            size=6,
+                            ctime=4567,
+                        )
+                    )
             else:
                 form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
             if req.method == "DELETE":
@@ -142,6 +158,8 @@ class Cluster:
                 },
             ]
         if path.endswith("/content"):
+            if params["content"] == "vztmpl":
+                return self.archives
             return self.imports if params["content"] == "import" else self.volumes
         if path.endswith("/snapshot"):
             return self.snapshots
@@ -179,7 +197,9 @@ class Cluster:
                 memory=int(data["memory"]),
                 unprivileged=int(data["unprivileged"]),
                 rootfs=f"fast:vm-{vmid}-disk-0,size=16G",
-                net0=data["net0"] + ",hwaddr=AA:BB:CC:DD:EE:FF",
+                net0=data["net0"]
+                if "hwaddr=" in data["net0"]
+                else data["net0"] + ",hwaddr=AA:BB:CC:DD:EE:FF",
             )
         elif path.endswith("/download-url"):
             self.imports.append(
@@ -191,6 +211,7 @@ class Cluster:
             )
         elif "/storage/local/content/" in path:
             volid = path.split("/content/")[1]
+            self.archives = [r for r in self.archives if r["volid"] != volid]
             self.imports = [r for r in self.imports if r["volid"] != volid]
         elif path.endswith("/qemu") or path.endswith("/clone"):
             vmid = int(data.get("vmid", data.get("newid")))
@@ -279,6 +300,10 @@ def pve(environment, monkeypatch):
                 templates=images,
                 hosts=hosts,
                 containers=cluster.containers,
+                container_images=cluster.container_images,
+                container_allocation=lambda step, ct: cluster.allocation_steps.append(
+                    step
+                ),
             ),
             *cluster.extra,
         ]
@@ -1464,3 +1489,77 @@ def test_create_and_explicit_admission_verify_once_per_host(web):
         ("verify", target),
         ("watch", "verify", INCARNATION, target.name, target.address),
     ]
+
+
+@pytest.fixture
+def shared(staging, tmp_path):
+    image = ContainerTemplate(
+        node="node1",
+        storage="local",
+        release=45,
+        generation="20261225211203",
+        build="20261224_20:33",
+        sha256="a" * 64,
+        recipe_sha256="b" * 64,
+        state_dir=tmp_path / "images",
+        prepare=lambda image, path: path.write_bytes(b"rootfs"),
+    )
+    staging.container_images = (image,)
+    staging.containers = (
+        replace(
+            staging.containers[0],
+            name="resolver",
+            image=image.name,
+            mac="02:11:22:33:44:55",
+            archive=None,
+            sha256=None,
+        ),
+    )
+    return staging
+
+
+def test_shared_template_and_new_container(shared):
+    name = shared.container_images[0].name
+    assert name == "fedora-45-lxc-amd64-20261225211203"
+    assert shared.run("create", "resolver") == 1
+    assert not shared.allocation_steps
+    assert shared.run("image-ctl", "create", name) == 0
+    assert shared.run("image-ctl", "create", name) == 0
+    assert shared.run("image-ctl", "status") == 0
+    assert shared.run("image-ctl", "delete", name) == 1
+    assert shared.run("create", "resolver") == 0
+    assert shared.run("create", "resolver") == 0
+    assert shared.allocation_steps == ["reserve", "bind", "resume", "bind"]
+    upload, create, start = shared.writes
+    assert upload[2]["checksum"] == hashlib.sha256(b"rootfs").hexdigest()
+    assert create[2]["ostemplate"] == "local:vztmpl/" + name + ".tar.gz"
+    assert create[2]["onboot"] == "1"
+    assert start[1].endswith("/status/start")
+    shared.configs[110]["description"] = "unrelated"
+    assert shared.run("create", "resolver") == 1
+    assert len(shared.writes) == 3
+
+
+def test_refuse_unverified_or_modified_volume(shared):
+    name = shared.container_images[0].name
+    shared.containers = ()
+    shared.archives.append(
+        dict(volid="local:vztmpl/" + name + ".tar.gz", size=6, ctime=4567)
+    )
+    assert shared.run("image-ctl", "create", name) == 1
+    assert shared.run("image-ctl", "delete", name) == 1
+    assert not shared.writes
+    shared.archives.clear()
+    assert shared.run("image-ctl", "create", name) == 0
+    shared.archives[0]["ctime"] += 1
+    assert shared.run("image-ctl", "delete", name) == 1
+    assert len(shared.writes) == 1
+    shared.archives[0]["ctime"] -= 1
+    assert shared.run("image-ctl", "delete", name) == 0
+    assert not shared.archives
+
+
+def test_generation_date():
+    assert image_name(45, "vm", "20261225211203") == "fedora-45-vm-amd64-20261225211203"
+    with pytest.raises(ConfigurationError):
+        image_name(45, "lxc", "20260230000000")
