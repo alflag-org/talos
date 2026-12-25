@@ -8,6 +8,19 @@ Set `VM.cpu_model` when guest software requires a particular Proxmox CPU
 model such as `x86-64-v3`. The model becomes part of the allocation identity
 and must match on reuse. Omit it to inherit the template setting.
 
+Set `VM.boot_disk` to a `BootDisk` to manage discard, SSD emulation and
+the I/O thread on `scsi0`. For example, `BootDisk(discard=True, ssd=True)`
+forwards discard requests and presents non-rotating media. Setting
+`iothread=True` selects VirtIO SCSI single for the VM. Review any other
+SCSI devices before changing the controller.
+
+Talos applies these settings to an offline clone before first boot. It
+leaves the template and external volumes unchanged. For an existing VM,
+coordinate the disk change with the recipe during maintenance. A mismatch
+blocks reuse without rewriting the disk or changing the allocation identity.
+Omitting `boot_disk` retains the original VirtIO SCSI controller check and
+leaves disk options unmanaged.
+
 For a tagged guest interface, set `VM.vlan_id` to the access VLAN on a
 VLAN-aware bridge. Omit it for an untagged interface or a VNet that already
 selects the network. The tag is part of the guest identity.

@@ -30,6 +30,23 @@ class Template:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class BootDisk:
+    """Options owned by the site for a VM's scsi0."""
+
+    discard: bool = False
+    ssd: bool = False
+    iothread: bool = False
+
+    def __post_init__(self):
+        require(
+            all(
+                type(value) is bool for value in (self.discard, self.ssd, self.iothread)
+            ),
+            "boot disk options",
+        )
+
+
 @dataclass(frozen=True)
 class VM:
     name: str
@@ -46,12 +63,15 @@ class VM:
     external_scsi1: str | None = None
     vlan_id: int | None = None
     cpu_model: str | None = None
+    boot_disk: BootDisk | None = None
 
 
 def identity(target):
     allocation = asdict(target)
     # An externally attached volume can be declared after the original clone.
     allocation.pop("external_scsi1", None)
+    # Tuning the same disk must not reassign the VM or change its ownership marker.
+    allocation.pop("boot_disk", None)
     # Optional settings must not change existing ownership markers.
     for key in ("vlan_id", "cpu_model"):
         if allocation.get(key) is None:
@@ -110,6 +130,7 @@ def validate_template(image):
 
 def validate_vm(vm, templates):
     require(isinstance(vm, VM) and vm.template in templates, "template")
+    require(vm.boot_disk is None or isinstance(vm.boot_disk, BootDisk), "boot disk")
     number(vm.cores, 1, 128, "cores")
     number(vm.memory_mib, 1024, 1048576, "memory_mib")
     number(vm.disk_gib, 5, 65536, "disk_gib")

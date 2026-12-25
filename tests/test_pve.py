@@ -10,6 +10,7 @@ import pytest
 
 from talos import (
     VM,
+    BootDisk,
     Container,
     Host,
     ProxmoxProvider,
@@ -342,6 +343,36 @@ def test_explicit_cpu_model_must_match_before_reusing_a_guest(pve):
     assert pve.writes == writes
 
 
+def test_boot_disk_policy_applies_only_to_the_clone_and_blocks_drift(pve):
+    pve.vms["worker"]["boot_disk"] = BootDisk(discard=True, ssd=True, iothread=True)
+    assert pve.run("create", "worker") == 0
+    vm = pve.configs[110]
+    assert vm["scsihw"] == "virtio-scsi-single"
+    assert vm["scsi0"] == "fast:disk,size=16G,discard=on,ssd=1,iothread=1"
+    assert pve.configs[9000]["scsihw"] == "virtio-scsi-pci"
+    assert "discard=" not in pve.configs[9000]["scsi0"]
+    writes = list(pve.writes)
+    assert pve.run("create", "worker") == 0
+    vm["scsi0"] = vm["scsi0"].replace("discard=on", "discard=ignore")
+    assert pve.run("create", "worker") == 1
+    assert pve.writes == writes
+
+
+def test_disk_tuning_preserves_existing_identity_and_unmanaged_options(pve):
+    assert pve.run("create", "worker") == 0
+    config = pve.configs[110]
+    config["scsi0"] += ",cache=none,serial=keep,ssd=1"
+    disk = BootDisk(discard=True)
+    pve.vms["worker"]["boot_disk"] = disk
+    writes = list(pve.writes)
+    assert pve.run("create", "worker") == 1
+    changes = guests.boot_disk_changes(config, disk)
+    assert changes == {"scsi0": "fast:disk,size=16G,cache=none,serial=keep,discard=on"}
+    config.update(changes)
+    assert pve.run("create", "worker") == 0
+    assert pve.writes == writes
+
+
 def test_tag_requires_vlan_aware_bridge_and_must_match_on_repeat(pve):
     pve.vms["worker"]["vlan_id"] = 120
     assert pve.run("create", "worker") == 1
@@ -418,6 +449,7 @@ def test_create_and_repeat_without_touching_existing_guests(pve, capsys):
         ("cores", True),
         ("cpu_model", "x86-64-v3,flags=+aes"),
         ("disk_gib", -1),
+        ("boot_disk", {"discard": "on"}),
         ("external_scsi1", ""),
         ("external_scsi1", "fast:vm-110-disk-1,size=100G"),
         ("address", "192.0.2.0/24"),
