@@ -106,6 +106,35 @@ def enrolling(vm, config):
     return f"{identity(vm)}-enrolling-{machine_id(config)}"
 
 
+def boot_disk_changes(config, disk):
+    """Only replace the three managed flags on the existing boot volume."""
+    changes = {}
+    controller = "virtio-scsi-single" if disk and disk.iothread else "virtio-scsi-pci"
+    if config.get("scsihw") != controller:
+        changes["scsihw"] = controller
+    if disk is None:
+        return changes
+
+    drive = properties(config.get("scsi0"))
+    check(
+        ("volume" in drive) != ("file" in drive) and "import-from" not in drive,
+        "expected one existing boot volume",
+    )
+    flags = {
+        "discard": "on" if disk.discard else "ignore",
+        "ssd": "1" if disk.ssd else "0",
+        "iothread": "1" if disk.iothread else "0",
+    }
+    defaults = {"discard": "ignore", "ssd": "0", "iothread": "0"}
+    if any(drive.get(k, defaults[k]) != v for k, v in flags.items()):
+        parts = [
+            s for s in config["scsi0"].split(",") if s.partition("=")[0] not in flags
+        ]
+        parts.extend(f"{k}={v}" for k, v in flags.items() if v != defaults[k])
+        changes["scsi0"] = ",".join(parts)
+    return changes
+
+
 def verify(api, target, image, *, creating=False):
     path = f"/nodes/{image.node}/qemu/{target.vmid}"
     config = api.get(path + "/config", current=1)
@@ -143,6 +172,8 @@ def verify(api, target, image, *, creating=False):
         )
         devices.add("scsi1")
     size = boot_disk_mib(config)
+    # Templates and initializing clones retain the image's original controller.
+    disk = target.boot_disk if isinstance(target, VM) and not creating else None
     check(
         config.get("name") == target.name
         and description == expected
@@ -151,7 +182,7 @@ def verify(api, target, image, *, creating=False):
         and config.get("ostype") == "l26"
         and config.get("serial0") == "socket"
         and config.get("vga") == "serial0"
-        and config.get("scsihw") == "virtio-scsi-pci"
+        and not boot_disk_changes(config, disk)
         and config.get("boot") == "order=scsi0"
         and str(config.get("agent")) in {"1", "enabled=1"}
         and volume(config, "scsi0").startswith(image.storage + ":")
@@ -267,6 +298,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
     }
     if vm.cpu_model is not None:
         data["cpu"] = vm.cpu_model
+    data.update(boot_disk_changes(config, vm.boot_disk))
     with run.step("infra.cloud-init"):
         # A full clone can take minutes. Check new reservations before attaching its NIC.
         _, present = inspect_target(api, scope, vm)
@@ -279,7 +311,11 @@ def clone(run, api, scope, vm, root, resume, enroll):
             data=data,
         )
         check(result is None, "unexpected configuration response")
-        verify(api, vm, image)
+        configured = verify(api, vm, image)
+        check(
+            volume(configured, "scsi0") == volume(config, "scsi0"),
+            "boot volume changed during configuration",
+        )
     with run.step("infra.first-boot"):
         run.write("first boot", task, api, image.node, path + "/status/start")
         check(
