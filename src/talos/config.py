@@ -9,7 +9,7 @@ from uuid import UUID
 
 from .cloud import Template, label, number, require, validate_template, validate_vm
 from .container_images import ContainerTemplate
-from .containers import Container
+from .containers import Container, RegisteredContainer
 from .errors import ConfigurationError, check
 from .guests import Guest
 from .targets import Host, Machine, Target, validate_recipe
@@ -22,7 +22,7 @@ class ProxmoxProvider:
     url: str
     tls_server_name: str | None = None
     templates: tuple[Template, ...] = ()
-    containers: tuple[Container, ...] = ()
+    containers: tuple[Container | RegisteredContainer, ...] = ()
     container_images: tuple[ContainerTemplate, ...] = ()
     container_allocation: Callable | None = None
     hosts: tuple[Host, ...] = ()
@@ -119,7 +119,9 @@ def _validate_provider(provider):
         validate_template(image)
     require(
         isinstance(provider.containers, tuple)
-        and all(isinstance(c, Container) for c in provider.containers),
+        and all(
+            isinstance(c, (Container, RegisteredContainer)) for c in provider.containers
+        ),
         "containers",
     )
     require(

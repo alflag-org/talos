@@ -4,7 +4,7 @@ from .cli import exclusive, host_cli, image_cli, running_uuid
 from .cloud import VM, BootDisk, Template, image_name, public_key
 from .config import Infrastructure, ManagedProvider, ProxmoxProvider
 from .container_images import ContainerTemplate
-from .containers import Container
+from .containers import Container, RegisteredContainer
 from .errors import AuthenticationError, ConfigurationError, OperationError
 from .services import HAProxyBinding, Route
 from .targets import Host, Machine, Recipe, Target, VerifiedHost
@@ -24,6 +24,7 @@ __all__ = [
     "ManagedProvider",
     "OperationError",
     "ProxmoxProvider",
+    "RegisteredContainer",
     "Recipe",
     "Route",
     "Target",
