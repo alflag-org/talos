@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from functools import cache
 
 from . import containers, images
+from .config import _validate_provider, container_target
 from .errors import AuthenticationError, ConfigurationError, OperationError
 from .guests import machine_id
 from .http import client
@@ -17,9 +18,9 @@ from .runner import Run
 from .targets import resolve
 
 
-def credentials(settings, names):
+def credentials(secrets, names):
     try:
-        retrieved = settings.secrets(names)
+        retrieved = secrets(names)
     except Exception:
         raise AuthenticationError(
             "required credentials could not be resolved"
@@ -77,13 +78,20 @@ def arguments(command, argv, resolver=None):
     return parser.parse_args(argv)
 
 
+@contextmanager
+def provider_api(provider, secrets, *, _values=None):
+    """Use an authenticated provider connection under the site's operation lock."""
+    _validate_provider(provider)
+    names = token_names(provider.alias)
+    values = credentials(secrets, names)
+    if _values is not None:
+        _values.update(values)
+    with client(provider.url.rstrip("/"), authorization(values, names)) as session:
+        yield Proxmox(session, provider.tls_server_name)
+
+
 def connect(stack, settings, source, values):
-    names = token_names(source.alias)
-    values.update(credentials(settings, names))
-    session = stack.enter_context(
-        client(source.url.rstrip("/"), authorization(values, names))
-    )
-    return Proxmox(session, source.tls_server_name)
+    return stack.enter_context(provider_api(source, settings.secrets, _values=values))
 
 
 def running_uuid(settings, name):
@@ -106,43 +114,71 @@ def dispatch(command, args, settings, stack, values, emit):
     def api(provider):
         return connect(stack, settings, settings.providers[provider], values)
 
-    if command == "host-ctl":
-        if args.action in ("stage", "status") or args.host in settings.containers:
-            if args.host not in settings.containers:
-                raise ConfigurationError("expected a container")
-            config, ct = settings.containers[args.host]
-            if isinstance(ct, containers.RegisteredContainer):
-                if args.action not in ("status", "start", "stop"):
-                    raise ConfigurationError(
-                        "expected a registered container power action"
-                    )
-                containers.operate(
-                    Run(emit=emit), api(config.alias), config, ct, args.action
-                )
-                return
-            if args.action == "delete" and ct.mac:
-                containers.delete(Run(emit=emit), api(config.alias), config, ct)
-                return
-            if args.action not in ("stage", "create"):
-                raise ConfigurationError("expected a registered container")
-            if (args.action == "create") != bool(ct.mac):
-                raise ConfigurationError("incorrect action for container allocation")
-            if ct.image:
-                containers.create(Run(emit=emit), api(config.alias), config, ct)
-            else:
-                containers.stage(Run(emit=emit), api(config.alias), config.scope, ct)
-            return
-        config, host = settings.host(args.host)
-        routes = resolve(settings.atlas, host, args.action)
-        emit(
-            f"{args.action} {host.name} provider={config.alias} target={host.external_id}"
-        )
-        machine = config.bind(host, api)
-        HostLifecycle(Run(emit=emit), host, routes, machine, settings.atlas).execute(
-            args.action
-        )
-    else:
-        images.execute(settings, args.action, args.name, api, emit)
+    if command == "image-ctl":
+        return images.execute(settings, args.action, args.name, api, emit)
+    name, action = args.host, args.action
+    run = Run(emit=emit)
+    if name in settings.containers:
+        config, ct = settings.containers[name]
+        if action == "status":
+            return containers.operate(run, api(config.alias), config, ct, action)
+        lifecycle = None
+        if name in config.container_recipes:
+            target = container_target(config, ct)
+            # Power and removal use the provider's container allocation callback.
+            routes = resolve(
+                settings.atlas,
+                target,
+                "verify" if action in {"start", "stop", "delete"} else action,
+            )
+            machine = containers.ContainerGuest(api(config.alias), config, ct)
+            lifecycle = HostLifecycle(run, target, routes, machine, settings.atlas)
+            if action in {"create", "verify", "in", "out"}:
+                return lifecycle.execute(action)
+        if action in ("start", "stop") and ct.mac:
+            return containers.operate(
+                run, api(config.alias), config, ct, action, lifecycle=lifecycle
+            )
+        if isinstance(ct, containers.RegisteredContainer):
+            raise ConfigurationError("expected a registered container power action")
+        if action == "delete" and ct.mac:
+            return containers.delete(
+                run, api(config.alias), config, ct, lifecycle=lifecycle
+            )
+        if action not in ("stage", "create") or (action == "create") != bool(ct.mac):
+            raise ConfigurationError("incorrect action for container allocation")
+        if ct.image:
+            return containers.create(run, api(config.alias), config, ct)
+        return containers.stage(run, api(config.alias), config.scope, ct)
+    if action == "stage":
+        raise ConfigurationError("expected a container")
+    config, host = settings.host(name)
+    if action == "status":
+        if not host.vm:
+            raise ConfigurationError("expected a Proxmox guest")
+        result = config.bind(host, api).status()
+        emit(json.dumps(result, sort_keys=True))
+        return result
+    routes = resolve(settings.atlas, host, action)
+    emit(f"{action} {host.name} provider={config.alias} target={host.external_id}")
+    machine = config.bind(host, api)
+    return HostLifecycle(run, host, routes, machine, settings.atlas).execute(action)
+
+
+def host_action(settings, action, name, *, emit=print):
+    """Run a pre-resolved host operation. The caller owns the operation lock."""
+    if action not in (*ACTIONS, "status", "stage"):
+        raise ConfigurationError("unsupported host action")
+    values = {}
+
+    def safe_emit(message):
+        for value in sorted(values.values(), key=len, reverse=True):
+            message = message.replace(value, "[REDACTED]")
+        emit(message)
+
+    with ExitStack() as stack:
+        args = argparse.Namespace(action=action, host=name)
+        return dispatch("host-ctl", args, settings, stack, values, safe_emit)
 
 
 def main(command, build, *, lock, argv=None, resolver=None):

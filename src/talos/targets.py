@@ -7,6 +7,7 @@ from typing import Literal
 
 from .cloud import VM
 from .errors import ConfigurationError
+from .proxmox import Proxmox
 from .services import HAProxyBinding, Route, command, identifier, require_commands
 
 
@@ -14,8 +15,10 @@ from .services import HAProxyBinding, Route, command, identifier, require_comman
 class VerifiedHost:
     name: str
     address: str
-    machine_id: str
+    machine_id: str | None
     external_id: str
+    mac: str | None = None
+    volumes: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -26,6 +29,7 @@ class Recipe(ABC):
     on_create: Literal["standby", "serving"] = "standby"
     monitoring: str | None = None
     allocation: str | Callable[[str, str, str, str], dict | None] | None = None
+    bootstrap: Callable[[VerifiedHost, Proxmox], None] | None = None
 
     @abstractmethod
     def configure(self, host: VerifiedHost) -> None:
@@ -62,6 +66,8 @@ def validate_recipe(host):
     policy = host.recipe
     if not isinstance(policy, Recipe) or not isinstance(policy.routes, dict):
         raise ConfigurationError("declare explicit service bindings")
+    if policy.bootstrap is not None and not callable(policy.bootstrap):
+        raise ConfigurationError("invalid bootstrap hook")
     if policy.monitoring is not None:
         command(policy.monitoring)
     if policy.allocation is not None:
@@ -88,13 +94,15 @@ def validate_recipe(host):
 
 
 def resolve(atlas, host, action):
-    if not host.vm and action not in {"create", "in", "out"}:
+    if not host.vm and action not in {"create", "verify", "in", "out"}:
         raise ConfigurationError(
             "preinstalled machines have no power or deletion provider"
         )
     policy = host.recipe
     if action == "delete":
-        if host.vm.external_scsi1:
+        if host.vm.external_scsi1 or any(
+            d.retain or not d.volume_id for d in host.vm.data_disks
+        ):
             raise ConfigurationError("cannot delete a VM with an external volume")
         if policy.allocation is None:
             raise ConfigurationError("deletion requires an allocation policy")
@@ -103,7 +111,7 @@ def resolve(atlas, host, action):
     commands = {b.command for b in policy.routes.values() if isinstance(b, Route)}
     if action in ("create", "delete") and isinstance(policy.allocation, str):
         commands.add(policy.allocation)
-    if action in ("create", "in", "delete") and policy.monitoring:
+    if action in ("create", "verify", "in", "delete") and policy.monitoring:
         commands.add(policy.monitoring)
     require_commands(atlas, commands)
     return {name: b.bind(atlas, name, host) for name, b in policy.routes.items()}

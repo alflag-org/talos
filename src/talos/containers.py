@@ -7,10 +7,18 @@ from dataclasses import dataclass
 from ipaddress import IPv4Interface
 from pathlib import Path
 
-from .cloud import identity, label, number, require, validate_network
+from .cloud import (
+    MountPoint,
+    identity,
+    label,
+    number,
+    require,
+    validate_network,
+    validate_volume_id,
+)
 from .container_images import ContainerImageRecipe
 from .errors import ConfigurationError, check
-from .guests import capacity, check_conflicts, cluster_guests, task
+from .guests import capacity, check_conflicts, cluster_guests, storage_volumes, task
 from .proxmox import properties
 
 
@@ -34,6 +42,8 @@ class Container:
     vlan_id: int
     dns: tuple[str, ...]
     ssh_key: str
+    mounts: tuple[MountPoint, ...] = ()
+    expected_root_volume: str | None = None
 
     def __post_init__(self):
         label(self.node, "node", r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
@@ -58,15 +68,76 @@ class Container:
         number(self.disk_gib, 5, 65536, "disk_gib")
         number(self.vlan_id, 1, 4094, "vlan_id")
         validate_network(self)
+        validate_mounts(self.mounts)
+        validate_volume_id(self.storage, self.expected_root_volume)
+        require(not self.mounts or self.mac, "mounts require a managed guest")
+
+
+def validate_mounts(mounts):
+    require(
+        isinstance(mounts, tuple)
+        and len(mounts) <= 256
+        and all(isinstance(m, MountPoint) for m in mounts),
+        "container mount points",
+    )
+    for index, mount in enumerate(mounts):
+        for other in mounts[:index]:
+            require(
+                not (
+                    (mount.path + "/").startswith(other.path + "/")
+                    or (other.path + "/").startswith(mount.path + "/")
+                ),
+                "overlapping mount paths",
+            )
+
+
+def mount_volumes(cfg, ct):
+    keys = {f"mp{i}" for i in range(len(ct.mounts))}
+    check(
+        keys == {k for k in cfg if k.startswith("mp")},
+        "unexpected container mount point",
+    )
+    root = properties(cfg.get("rootfs")).get("volume")
+    check(
+        not ct.expected_root_volume or root == ct.expected_root_volume,
+        "container root volume differs",
+    )
+    result = {"rootfs": root}
+    for i, mount in enumerate(ct.mounts):
+        key = f"mp{i}"
+        drive = properties(cfg[key])
+        vol = drive.get("volume", "")
+        check(
+            vol.startswith(mount.storage + ":")
+            and (mount.volume_id is None or vol == mount.volume_id)
+            and vol not in result.values()
+            and drive.get("mp") == mount.path
+            and drive.get("size") == f"{mount.size_gib}G"
+            and not set(drive).intersection({"shared", "ro", "mountoptions", "quota"}),
+            "container data volume differs",
+        )
+        result[key] = vol
+    return tuple(result.items())
 
 
 def reserve(api, scope, ct):
     guests = cluster_guests(api, scope, ct)
     check(all(g["vmid"] != ct.vmid for g in guests), "CTID already allocated")
+    check(not ct.expected_root_volume, "bound container is missing")
     check_conflicts(api, guests, ct)
     root = f"/nodes/{ct.node}"
     stores = api.get(root + "/storage")
-    capacity(stores, ct.storage, "rootdir", ct.disk_gib * 1024**3)
+    needed = {ct.storage: ct.disk_gib}
+    for mount in ct.mounts:
+        check(not mount.volume_id, "existing mount requires its original container")
+        needed[mount.storage] = needed.get(mount.storage, 0) + mount.size_gib
+    for store, gib in needed.items():
+        capacity(stores, store, "rootdir", gib * 1024**3)
+    if ct.mac:
+        check(
+            not storage_volumes(api, ct.node, ct.vmid, needed),
+            "unexpected existing container volumes",
+        )
     if not ct.image:
         capacity(stores, ct.template_storage, "vztmpl", 1024**3)
     check(
@@ -83,6 +154,7 @@ def reserve(api, scope, ct):
 def verify(config, ct):
     net = properties(config.get("net0"))
     disk = properties(config.get("rootfs"))
+    mount_volumes(config, ct)
     check(
         not config.get("lock")
         and "deprecated" not in config.get("tags", "").lower()
@@ -105,7 +177,8 @@ def verify(config, ct):
         and net.get("hwaddr")
         and (not ct.mac or net["hwaddr"].lower() == ct.mac)
         and not any(
-            k.startswith(("mp", "dev", "lxc.")) or (k.startswith("net") and k != "net0")
+            k.startswith(("dev", "lxc.", "unused"))
+            or (k.startswith("net") and k != "net0")
             for k in config
         ),
         "unexpected LXC configuration, inspect before starting",
@@ -176,6 +249,10 @@ def launch(run, api, scope, ct, volume):
             net0=net,
             nameserver=" ".join(ct.dns),
             **{"ssh-public-keys": ct.ssh_key},
+            **{
+                f"mp{i}": f"{m.storage}:{m.size_gib},mp={m.path}"
+                for i, m in enumerate(ct.mounts)
+            },
         )
     first_boot(run, api, ct)
 
@@ -183,8 +260,17 @@ def launch(run, api, scope, ct, volume):
 def first_boot(run, api, ct):
     path = f"/nodes/{ct.node}/lxc/{ct.vmid}"
     with run.step("infra.first-boot"):
-        verify(api.get(path + "/config", current=1), ct)
+        config = api.get(path + "/config", current=1)
+        verify(config, ct)
         verify(api.get(path + "/config"), ct)
+        if ct.mac:
+            check(
+                storage_volumes(
+                    api, ct.node, ct.vmid, {ct.storage, *(m.storage for m in ct.mounts)}
+                )
+                == sorted(dict(mount_volumes(config, ct)).values()),
+                "unexpected container storage before first boot",
+            )
         check(
             api.get(path + "/status/current")["status"] == "stopped",
             "expected stopped container",
@@ -196,7 +282,7 @@ def first_boot(run, api, ct):
         )
 
 
-def create(run, api, provider, ct):
+def create(run, api, provider, ct, *, before_clone=None):
     """Only resume an interrupted allocation with its exact MAC and configuration."""
     scope = provider.scope
     path = f"/nodes/{ct.node}/lxc/{ct.vmid}"
@@ -230,6 +316,10 @@ def create(run, api, provider, ct):
         recipe = ContainerImageRecipe(provider, image, api)
         with run.step("placement.lxc"):
             reserve(api, scope, ct)
+        if before_clone:
+            before_clone()
+            recipe.create(run)
+        else:
             check(
                 recipe.inspect()["state"] == "ready",
                 f"run image-ctl create {ct.image} first",
@@ -255,9 +345,10 @@ def create(run, api, provider, ct):
             run.write(
                 "bind verified container", provider.container_allocation, "bind", ct
             )
-        run.emit(
-            f"READY {ct.name} CTID={ct.vmid}; verify the SSH host key before provisioning"
-        )
+        if before_clone is None:
+            run.emit(
+                f"CREATED {ct.name} CTID={ct.vmid}; verify the SSH host key before provisioning"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -272,6 +363,8 @@ class RegisteredContainer:
     bridge: str
     vlan_id: int
     storage: str
+    mounts: tuple[MountPoint, ...] = ()
+    expected_root_volume: str | None = None
     image = None
 
     def __post_init__(self):
@@ -281,6 +374,9 @@ class RegisteredContainer:
         label(self.mac, "unicast MAC", r"[0-9a-f][02468ace](?::[0-9a-f]{2}){5}")
         number(self.vlan_id, 1, 4094, "vlan_id")
         require(str(IPv4Interface(self.address)) == self.address, "container address")
+        validate_mounts(self.mounts)
+        validate_volume_id(self.storage, self.expected_root_volume)
+        require(all(m.volume_id for m in self.mounts), "registered mount identity")
 
 
 def observe(api, provider, ct, *, deleting=False):
@@ -316,6 +412,9 @@ def observe(api, provider, ct, *, deleting=False):
     net = properties(cfg.get("net0"))
     root = properties(cfg.get("rootfs")).get("volume")
     marker = cfg.get("description", "").strip()
+    volumes = mount_volumes(cfg, ct)
+    if isinstance(ct, Container):
+        verify(cfg, ct)
     check(
         cfg.get("hostname") == ct.name
         and cfg.get("ostype") == "fedora"
@@ -328,9 +427,17 @@ def observe(api, provider, ct, *, deleting=False):
         and net.get("name") == "eth0"
         and net.get("type") == "veth"
         and net.get("firewall") == "1"
-        and root == f"{ct.storage}:vm-{ct.vmid}-disk-0"
+        and (
+            root == ct.expected_root_volume
+            if ct.expected_root_volume
+            else re.fullmatch(
+                re.escape(ct.storage)
+                + rf":(?:{ct.vmid}/)?(?:vm|subvol)-{ct.vmid}-disk-0(?:\.raw)?",
+                root or "",
+            )
+        )
         and not any(
-            k.startswith(("mp", "dev", "lxc.")) or (k.startswith("net") and k != "net0")
+            k.startswith(("dev", "lxc.")) or (k.startswith("net") and k != "net0")
             for k in cfg
         ),
         "unexpected container identity, network or disk",
@@ -338,7 +445,10 @@ def observe(api, provider, ct, *, deleting=False):
     state = api.get(path + "/status/current")["status"]
     check(state in ("stopped", "running"), "unexpected container power state")
     if deleting:
-        verify(cfg, ct)
+        check(
+            all(not m.retain and m.volume_id for m in ct.mounts),
+            "retained or unpinned guest volumes",
+        )
         check(state == "stopped", "stop the container before deletion")
         check(
             not cfg.get("protection")
@@ -347,29 +457,63 @@ def observe(api, provider, ct, *, deleting=False):
             "protected container, extra disks or snapshots require inspection",
         )
         check(
-            not check_conflicts(api, guests, ct, [root]), "container disk is referenced"
+            not check_conflicts(api, guests, ct, dict(volumes).values()),
+            "container disk is referenced",
         )
-    return dict(state=state, marker=marker, rootfs=root, digest=cfg["digest"])
+    return dict(
+        state=state, marker=marker, rootfs=root, digest=cfg["digest"], volumes=volumes
+    )
 
 
-def operate(run, api, provider, ct, action):
+class ContainerGuest:
+    """Use the host lifecycle for registered recipes, including post-boot checks."""
+
+    def __init__(self, api, provider, ct):
+        self.api = api
+        self.provider = provider
+        self.ct = ct
+        self.mac = ct.mac
+        self.volumes = ()
+
+    def prepare(self, run, *, enroll, before_clone):
+        check(not enroll, "implicit container admission is unsupported")
+        create(run, self.api, self.provider, self.ct, before_clone=before_clone)
+
+    def identity(self, *, running=False, expected=None):
+        ct = self.ct
+        data = observe(self.api, self.provider, ct)
+        target = f"{self.provider.scope}/{ct.node}/{ct.vmid}/lxc:{ct.mac}"
+        check(expected is None or target == expected, "container identity changed")
+        check(
+            not self.volumes or self.volumes == data["volumes"],
+            "container volumes changed",
+        )
+        check(
+            not running or data["state"] == "running",
+            "container is stopped, use host-ctl start",
+        )
+        self.volumes = data["volumes"]
+        return target
+
+    def finish_admission(self, run, expected):
+        """Containers do not carry an initial automatic admission marker."""
+
+
+def operate(run, api, provider, ct, action, *, lifecycle=None):
     current = observe(api, provider, ct)
     if action == "status":
-        run.emit(
-            json.dumps(
-                dict(
-                    name=ct.name,
-                    ctid=ct.vmid,
-                    node=ct.node,
-                    address=ct.address,
-                    mac=ct.mac,
-                    state=current["state"],
-                    rootfs=current["rootfs"],
-                ),
-                sort_keys=True,
-            )
+        result = dict(
+            name=ct.name,
+            ctid=ct.vmid,
+            node=ct.node,
+            address=ct.address,
+            mac=ct.mac,
+            state=current["state"],
+            rootfs=current["rootfs"],
+            volumes=dict(current["volumes"]),
         )
-        return
+        run.emit(json.dumps(result, sort_keys=True))
+        return result
     wanted, verb, options = {
         "start": ("running", "start", {}),
         "stop": ("stopped", "shutdown", dict(timeout=180, forceStop=0)),
@@ -378,6 +522,8 @@ def operate(run, api, provider, ct, action):
         run.emit(f"UNCHANGED {ct.name} {wanted}")
         return
     with run.step("container." + verb):
+        if lifecycle:
+            lifecycle.require_detached()
         provider.container_allocation("power", ct)
         check_conflicts(api, cluster_guests(api, provider.scope, ct), ct)
         check(
@@ -400,39 +546,39 @@ def operate(run, api, provider, ct, action):
     run.emit(f"{ct.name} {wanted}")
 
 
-def delete(run, api, provider, ct):
+def delete(run, api, provider, ct, *, lifecycle=None):
     """Persist retirement intent before deleting the verified root volume."""
-    store = f"/nodes/{ct.node}/storage/{ct.storage}/content"
 
     def disks():
-        path = f"/storage/{ct.storage}"
-        grants = api.get("/access/permissions", path=path).get(path, {})
-        check(
-            grants.get("Datastore.Allocate") in (0, 1),
-            "complete storage visibility required",
+        return storage_volumes(
+            api, ct.node, ct.vmid, {ct.storage, *(m.storage for m in ct.mounts)}
         )
-        return [r["volid"] for r in api.get(store, vmid=ct.vmid)]
 
     allocation = provider.container_allocation
     with run.step("container.preflight"):
+        if lifecycle:
+            lifecycle.require_detached()
         state = allocation("authorize", ct)
         check(state in ("bound", "deleting"), "missing container ownership")
         before = observe(api, provider, ct, deleting=True)
         check(
             before or state == "deleting", "missing container without retirement intent"
         )
+        expected = sorted(dict(before["volumes"]).values()) if before else []
         check(
-            disks() == ([before["rootfs"]] if before else []),
+            disks() == expected,
             "unexpected container volumes",
         )
     if before:
         with run.step("container.delete"):
+            if lifecycle:
+                lifecycle.require_detached()
             if state == "bound":
                 run.write("record container retirement", allocation, "begin-delete", ct)
             check(
                 allocation("authorize", ct) == "deleting"
                 and observe(api, provider, ct, deleting=True) == before
-                and disks() == [before["rootfs"]],
+                and disks() == expected,
                 "container changed before deletion",
             )
             run.write(
@@ -445,6 +591,14 @@ def delete(run, api, provider, ct):
                 purge=0,
                 **{"destroy-unreferenced-disks": 0},
             )
+    if lifecycle and lifecycle.recipe.monitoring:
+        check(
+            observe(api, provider, ct, deleting=True) is None and not disks(),
+            "container deletion unconfirmed",
+        )
+        lifecycle.monitoring(
+            "unregister", f"{provider.scope}/{ct.node}/{ct.vmid}/lxc:{ct.mac}"
+        )
     with run.step("allocation.release"):
         check(
             observe(api, provider, ct, deleting=True) is None and not disks(),
