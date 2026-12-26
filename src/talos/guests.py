@@ -40,24 +40,38 @@ def task(api, node, path, method="POST", *, files=None, **data):
     raise OperationError("task timed out, verify completion before retrying")
 
 
-def match(guests, target, node):
+def match(guests, target, node, *, kind="qemu", creating=False):
     matches = [
         g
         for g in guests
-        if g["vmid"] == target.vmid or g.get("name", "").lower() == target.name
+        if g["vmid"] == target.vmid or (g.get("name") or "").lower() == target.name
     ]
     if not matches:
         return False
     row = matches[0]
     check(
         len(matches) == 1
-        and row["type"] == "qemu"
+        and row["type"] == kind
         and row["node"] == node
         and row["vmid"] == target.vmid
-        and row.get("name") == target.name,
+        and (creating or row.get("name") == target.name),
         "VMID, name or node conflict",
     )
-    return True
+    return row.get("name") == target.name
+
+
+def wait_for_guest(run, api, scope, target, kind):
+    # A successful creation task can precede the cluster listing or its name.
+    placement = target.template if kind == "qemu" else target
+
+    def visible():
+        guests = cluster_guests(api, scope, placement)
+        if not match(guests, target, placement.node, kind=kind, creating=True):
+            return False
+        check_conflicts(api, guests, target)
+        return True
+
+    run.wait(visible, 30)
 
 
 def check_conflicts(api, guests, target, volumes=()):
@@ -386,8 +400,11 @@ def clone(run, api, scope, vm, root, resume, enroll):
         data[f"scsi{index}"] = new_drive(disk)
     with run.step("infra.cloud-init"):
         # A full clone can take minutes. Check new reservations before attaching its NIC.
-        _, present = inspect_target(api, scope, vm)
-        check(present, "new VM is no longer visible")
+        if resume:
+            _, present = inspect_target(api, scope, vm)
+            check(present, "new VM is no longer visible")
+        else:
+            wait_for_guest(run, api, scope, vm, "qemu")
         result = run.write(
             "configure network, operator key and first boot",
             api.call,
