@@ -1,5 +1,6 @@
 """Public API for site-owned infrastructure and host recipes."""
 
+from .bootstrap import host_public_key
 from .cli import exclusive, host_cli, image_cli, running_uuid
 from .cloud import VM, BootDisk, Template, image_name, public_key
 from .config import Infrastructure, ManagedProvider, ProxmoxProvider
@@ -16,6 +17,7 @@ __all__ = [
     "ConfigurationError",
     "Container",
     "ContainerTemplate",
+    "host_public_key",
     "image_name",
     "HAProxyBinding",
     "Host",
