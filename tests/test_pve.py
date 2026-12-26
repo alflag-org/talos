@@ -100,6 +100,7 @@ class Cluster:
         self.requests = []
         self.secrets = []
         self.available = 100 * 1024**3
+        self.bulk_available = 50 * 1024**3
         self.vlan_aware = False
 
     def allocate_container(self, step, ct):
@@ -169,6 +170,12 @@ class Cluster:
                     "avail": self.available,
                 },
                 {
+                    "storage": "bulk",
+                    "active": 1,
+                    "content": "images",
+                    "avail": self.bulk_available,
+                },
+                {
                     "storage": "local",
                     "active": 1,
                     "content": "import,vztmpl",
@@ -177,10 +184,21 @@ class Cluster:
             ]
         if path.endswith("/content"):
             if "vmid" in params:
-                return [r for r in self.volumes if r["vmid"] == int(params["vmid"])]
+                return [
+                    r
+                    for r in self.volumes
+                    if r["vmid"] == int(params["vmid"])
+                    and r["volid"].startswith(path.split("/")[-2] + ":")
+                ]
             if params.get("content") == "vztmpl":
                 return self.archives
-            return self.imports if params.get("content") == "import" else self.volumes
+            if params.get("content") == "import":
+                return self.imports
+            return [
+                r
+                for r in self.volumes
+                if r["volid"].startswith(path.split("/")[-2] + ":")
+            ]
         if path.endswith("/snapshot"):
             return self.snapshots
         if path.endswith("/network"):
@@ -250,14 +268,15 @@ class Cluster:
             self.rows.append(
                 {"node": "node1", "vmid": vmid, "type": "qemu", "name": data["name"]}
             )
+            store = data.get("storage", "fast")
             self.configs[vmid] = {
                 **(self.configs.get(9000, {})),
                 **data,
                 "template": 0,
                 "smbios1": "uuid=" + UUID,
                 "digest": "first",
-                "scsi0": "fast:disk,size=5G",
-                "ide2": f"fast:vm-{vmid}-cloudinit,media=cdrom",
+                "scsi0": f"{store}:disk,size=5G",
+                "ide2": f"{store}:vm-{vmid}-cloudinit,media=cdrom",
             }
         elif path.endswith("/template"):
             vmid = int(path.split("/")[-2])
@@ -271,7 +290,10 @@ class Cluster:
         elif path.endswith("/resize"):
             assert data["digest"] == "first"
             self.configs[110].update(
-                digest="resized", scsi0="fast:disk,size=" + data["size"]
+                digest="resized",
+                scsi0=self.configs[110]["scsi0"].split(",")[0]
+                + ",size="
+                + data["size"],
             )
         elif path.endswith("/config"):
             conf = self.configs[110]
@@ -283,7 +305,11 @@ class Cluster:
             conf.update(data)
             if "scsi1" in data:
                 self.allocate(110, "scsi1", data["scsi1"])
-            if "scsi1" in data or "virtio=" in data["net0"]:
+            if (
+                "scsi1" in data
+                or "virtio=" in data["net0"]
+                or conf["scsi0"].startswith("bulk:")
+            ):
                 self.volumes.extend(
                     dict(vmid=110, volid=conf[k].split(",")[0])
                     for k in ("scsi0", "ide2")
@@ -2018,4 +2044,59 @@ def test_external_scsi1_can_require_exact_legacy_disk_settings_without_adoption(
     ):
         vm["data_disks"] = (invalid,)
         assert pve.run("verify", "worker") == 2
+    assert pve.writes == writes
+
+
+def test_full_clone_destination_independent_of_template_through_delete(
+    pve, environment
+):
+    vm = pve.vms["worker"]
+    vm.update(root_storage="bulk", boot_disk=BootDisk(discard=True))
+    host = host_action(environment.build(), "create", "worker")
+    assert dict(host.volumes) == {"scsi0": "bulk:disk"}
+    (clone,) = [data for _, path, data in pve.writes if path.endswith("/clone")]
+    assert clone["storage"] == "bulk" and clone["full"] == "1"
+    assert pve.configs[110]["ide2"].startswith("bulk:")
+    assert pve.configs[110]["scsi0"] == "bulk:disk,size=16G,discard=on"
+    template = pve.configs[9000].copy()
+    assert template["scsi0"].startswith("fast:")
+    vm.update(expected_root_volume="fast:disk")
+    assert pve.run("verify", "worker") == 2
+    vm.update(expected_root_volume="bulk:disk")
+    assert pve.run("verify", "worker") == 0
+    proof = dict(target=INCARNATION, address="192.0.2.10", state="bound")
+
+    def allocation(action, *args):
+        if action == "begin-delete":
+            proof["state"] = "deleting"
+        if action == "release":
+            proof["state"] = "released"
+        return proof
+
+    pve.policy["allocation"] = allocation
+    assert pve.run("delete", "worker") == 0 and proof["state"] == "released"
+    assert pve.configs[9000] == template and all(r["vmid"] == 9000 for r in pve.volumes)
+
+
+def test_destination_capacity_includes_other_volumes_on_that_storage(pve):
+    vm = pve.vms["worker"]
+    vm.update(
+        root_storage="bulk",
+        data_disks=(DataDisk(storage="bulk", size_gib=35, serial="logs"),),
+    )
+    assert pve.run("create", "worker") == 1 and 110 not in pve.configs
+    assert not any(path.endswith("/clone") for _, path, _ in pve.writes)
+    vm["data_disks"] = (DataDisk(storage="fast", size_gib=35, serial="logs"),)
+    assert pve.run("create", "worker") == 0
+
+
+def test_explicit_template_storage_preserves_legacy_marker(pve):
+    assert pve.run("create", "worker") == 0
+    writes = list(pve.writes)
+    pve.vms["worker"]["root_storage"] = "fast"
+    assert pve.run("verify", "worker") == 0
+    pve.vms["worker"]["root_storage"] = "bulk"
+    assert pve.run("create", "worker") == 1
+    pve.vms["worker"]["root_storage"] = ""
+    assert pve.run("create", "worker") == 2
     assert pve.writes == writes

@@ -131,10 +131,17 @@ class VM:
     data_disks: tuple[DataDisk, ...] = ()
     expected_root_volume: str | None = None
     expected_machine_id: str | None = None
+    root_storage: str | None = None
+
+    @property
+    def storage(self) -> str:
+        return self.template.storage if self.root_storage is None else self.root_storage
 
 
 def identity(target):
     allocation = asdict(target)
+    if isinstance(target, VM) and target.storage == target.template.storage:
+        allocation.pop("root_storage")
     # An externally attached volume can be declared after the original clone.
     if allocation.pop("external_scsi1", None):
         # Existing VMs can start checking flags on the same retained volume.
@@ -216,7 +223,8 @@ def validate_vm(vm, templates):
     validate_network(vm)
     if vm.cpu_model is not None:
         label(vm.cpu_model, "cpu_model")
-    validate_volume_id(vm.template.storage, vm.expected_root_volume)
+    label(vm.storage, "root storage")
+    validate_volume_id(vm.storage, vm.expected_root_volume)
     if vm.expected_machine_id is not None:
         uid = UUID(vm.expected_machine_id)
         require(uid.int and str(uid) == vm.expected_machine_id, "VM identity")

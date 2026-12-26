@@ -137,6 +137,15 @@ def new_drive(disk):
 DISK_DEFAULTS = {"discard": "ignore", "ssd": "0", "iothread": "0"}
 
 
+def tracks_volumes(vm):
+    return (
+        vm.mac is not None
+        or bool(vm.data_disks)
+        or vm.expected_root_volume is not None
+        or vm.storage != vm.template.storage
+    )
+
+
 def attached_disks(config, vm):
     disks = {"scsi0": volume(config, "scsi0")}
     if vm.external_scsi1 and not vm.data_disks:
@@ -253,13 +262,13 @@ def verify(api, target, image, *, creating=False):
         and "deprecated" not in config.get("tags", "").lower()
         and config.get("boot") == "order=scsi0"
         and str(config.get("agent")) in {"1", "enabled=1"}
-        and volume(config, "scsi0").startswith(image.storage + ":")
+        and volume(config, "scsi0").startswith(target.storage + ":")
         and (
             not isinstance(target, VM)
             or target.expected_root_volume is None
             or volume(config, "scsi0") == target.expected_root_volume
         )
-        and volume(config, "ide2").startswith(image.storage + ":")
+        and volume(config, "ide2").startswith(target.storage + ":")
         and "cloudinit" in volume(config, "ide2")
         and not any(
             k in config for k in ("args", "cicustom", "cipassword", "hookscript")
@@ -323,7 +332,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
     with run.step("infra.clone"):
         if not resume:
             run.write(
-                f"CREATE VM {vm.name} from {image.name} on {image.storage} "
+                f"CREATE VM {vm.name} from {image.name} on {vm.storage} "
                 f"{vm.cores} cores {vm.memory_mib} MiB {vm.disk_gib} GiB "
                 f"{vm.bridge} {vm.address} gateway={vm.gateway} DNS={','.join(vm.dns)}",
                 task,
@@ -334,7 +343,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
                 name=vm.name,
                 description=identity(vm) + "-initializing",
                 full=1,
-                storage=image.storage,
+                storage=vm.storage,
             )
         config = verify(api, vm, image, creating=True)
     with run.step("infra.disk"):
@@ -393,7 +402,7 @@ def clone(run, api, scope, vm, root, resume, enroll):
             and machine_id(configured) == machine_id(config),
             "boot volume or machine changed during configuration",
         )
-        if vm.mac or vm.data_disks:
+        if tracks_volumes(vm):
             check_volume_set(api, vm, configured)
     with run.step("infra.first-boot"):
         run.write("first boot", task, api, image.node, path + "/status/start")
@@ -436,7 +445,7 @@ def check_volume_set(api, vm, config):
         api,
         vm.template.node,
         vm.vmid,
-        {vm.template.storage, *(d.storage for d in vm.data_disks)},
+        {vm.storage, *(d.storage for d in vm.data_disks)},
     )
     check(disk_set == expected, "unexpected VM volumes")
 
@@ -594,14 +603,14 @@ class Guest:
             if exists:
                 needed = max(0, needed - boot_disk_mib(conf))
             stores = api.get(root + "/storage")
-            totals = {image.storage: needed * 1024**2}
+            totals = {vm.storage: needed * 1024**2}
             for disk in vm.data_disks:
                 totals[disk.storage] = (
                     totals.get(disk.storage, 0) + disk.size_gib * 1024**3
                 )
             for store, nbytes in totals.items():
                 capacity(stores, store, "images", nbytes)
-            if vm.mac or vm.data_disks:
+            if tracks_volumes(vm):
                 check_volume_set(self.api, self.vm, conf if exists else None)
             networks = api.get(root + "/network", type="any_bridge")
             check(
@@ -619,12 +628,12 @@ class Guest:
     def observe(self, *, missing_ok=False):
         _, exists = inspect_target(self.api, self.scope, self.vm)
         if not exists and missing_ok:
-            if self.vm.mac or self.vm.data_disks:
+            if tracks_volumes(self.vm):
                 check_volume_set(self.api, self.vm, None)
             return None
         check(exists, "allocated guest not found")
         config = verify(self.api, self.vm, self.vm.template)
-        if self.vm.mac or self.vm.data_disks:
+        if tracks_volumes(self.vm):
             observed = attached_disks(config, self.vm)
             check(
                 not self.volumes or self.volumes == observed,
@@ -728,7 +737,7 @@ class Guest:
             [r["name"] for r in self.api.get(self.path + "/snapshot")] == ["current"],
             "VM snapshots require inspection",
         )
-        if self.vm.mac or self.vm.data_disks:
+        if tracks_volumes(self.vm):
             check_volume_set(self.api, self.vm, config)
             guests = cluster_guests(self.api, self.scope, self.vm.template)
             check(

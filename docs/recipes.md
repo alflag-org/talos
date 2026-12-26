@@ -10,6 +10,13 @@ Set `VM.cpu_model` when guest software requires a particular Proxmox CPU
 model such as `x86-64-v3`. The model becomes part of the allocation identity
 and must match on reuse. Omit it to inherit the template setting.
 
+Set `VM.root_storage` to place a full clone's boot disk and Cloud-Init
+drive on a different storage from the template. The source image stays on
+`Template.storage`. The effective destination (`VM.storage`) defaults to
+the template storage. Explicitly setting that same storage preserves the
+ownership marker. A different value selects a new allocation, never a
+migration of an existing guest.
+
 Set `VM.boot_disk` to a `BootDisk` to manage discard, SSD emulation and
 the I/O thread on `scsi0`. For example, `BootDisk(discard=True, ssd=True)`
 forwards discard requests and presents non-rotating media. Setting
@@ -140,7 +147,7 @@ the single VirtIO SCSI controller. Declare LXC `mounts` with `MountPoint`
 values from `mp0` onwards. Use dedicated, non-overlapping guest data paths.
 Only Proxmox-managed storage can supply these volumes.
 
-For a newly allocated VM with an explicit MAC or additional disks, and for
+For a VM with an explicit MAC, separate root storage or additional disks, and for
 managed containers, `VerifiedHost.volumes` carries slot and volume ID pairs.
 Store the IDs before initializing any filesystem. Supply `expected_root_volume`
 for the boot disk or root filesystem and `volume_id` for every additional
