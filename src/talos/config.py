@@ -1,7 +1,7 @@
 """Validate Python definitions before requesting credentials or contacting providers."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,7 +12,7 @@ from .container_images import ContainerTemplate
 from .containers import Container, RegisteredContainer
 from .errors import ConfigurationError, check
 from .guests import Guest
-from .targets import Host, Machine, Target, validate_recipe
+from .targets import Host, Machine, Recipe, Target, validate_recipe
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -25,6 +25,7 @@ class ProxmoxProvider:
     containers: tuple[Container | RegisteredContainer, ...] = ()
     container_images: tuple[ContainerTemplate, ...] = ()
     container_allocation: Callable | None = None
+    container_recipes: dict[str, Recipe] = field(default_factory=dict)
     hosts: tuple[Host, ...] = ()
 
     @property
@@ -129,7 +130,17 @@ def _validate_provider(provider):
         and all(isinstance(i, ContainerTemplate) for i in provider.container_images),
         "container images",
     )
+    require(
+        isinstance(provider.container_recipes, dict)
+        and provider.container_recipes.keys()
+        <= {c.name for c in provider.containers if c.mac and c.image},
+        "managed container recipes",
+    )
     for ct in provider.containers:
+        if ct.name in provider.container_recipes:
+            host = container_target(provider, ct)
+            validate_recipe(host)
+            require(host.recipe.on_create == "standby", "container initial admission")
         if ct.image:
             require(
                 any(
@@ -157,6 +168,15 @@ def _validate_provider(provider):
     )
 
 
+def container_target(provider, ct):
+    return Target(
+        ct.name,
+        f"{provider.scope}/{ct.node}/{ct.vmid}",
+        ct.address.split("/")[0],
+        provider.container_recipes[ct.name],
+    )
+
+
 class Infrastructure:
     """An in-memory snapshot of a site's reviewed placements and recipes."""
 
@@ -175,7 +195,7 @@ class Infrastructure:
             raise ConfigurationError("invalid infrastructure definition") from None
 
     def _register(self, providers):
-        scopes, addresses, identities = set(), set(), set()
+        scopes, addresses, identities, macs = set(), set(), set(), set()
         generations = {}
         for provider in providers:
             _validate_provider(provider)
@@ -192,6 +212,9 @@ class Infrastructure:
                     )
                     require(ip not in addresses, "duplicate address")
                     addresses.add(ip)
+                    if ct.mac:
+                        require(ct.mac not in macs, "duplicate MAC")
+                        macs.add(ct.mac)
                     self.containers[ct.name] = provider, ct
                 for image in (*provider.templates, *provider.container_images):
                     generation = (
@@ -216,6 +239,10 @@ class Infrastructure:
                 )
                 if isinstance(provider, ManagedProvider):
                     require(isinstance(machine, Machine), "physical machine")
+                    require(
+                        host.recipe.bootstrap is None,
+                        "guest bootstrap requires Proxmox",
+                    )
                     uid = UUID(machine.uuid)
                     require(uid.int and uid not in identities, "physical UUID")
                     identities.add(uid)
@@ -227,6 +254,9 @@ class Infrastructure:
                     )
                 else:
                     validate_vm(machine, provider.templates)
+                    if machine.mac:
+                        require(machine.mac not in macs, "duplicate MAC")
+                        macs.add(machine.mac)
                     target = Target(
                         name,
                         f"{provider.scope}/{machine.template.node}/{machine.vmid}",

@@ -268,6 +268,18 @@ class ImageRecipe:
         run.emit(f"DELETED {image.name}")
 
 
+def ensure_image(provider, api, image, *, emit=print):
+    """Prepare only this exact pinned placement, with the same checks as image-ctl."""
+    if isinstance(image, ContainerTemplate) and image in provider.container_images:
+        recipe = ContainerImageRecipe(provider, image, api)
+    elif image in provider.templates:
+        recipe = ImageRecipe(provider, image, api)
+    else:
+        raise ConfigurationError("image is not declared on this provider")
+    recipe.create(Run(emit=emit))
+    check(recipe.inspect()["state"] == "ready", "image preparation not confirmed")
+
+
 def placements(settings, name):
     found = False
     for provider in settings.providers.values():

@@ -3,10 +3,19 @@
 A site declares each host once as a `Host(machine, recipe)`. Give a
 `ProxmoxProvider` its templates and VM hosts. A `ManagedProvider` accepts
 only preinstalled machines with independently verified SMBIOS UUIDs.
+For a managed LXC, supply the `Container` in `containers` and its recipe
+in `container_recipes`, keyed by guest name.
 
 Set `VM.cpu_model` when guest software requires a particular Proxmox CPU
 model such as `x86-64-v3`. The model becomes part of the allocation identity
 and must match on reuse. Omit it to inherit the template setting.
+
+Set `VM.root_storage` to place a full clone's boot disk and Cloud-Init
+drive on a different storage from the template. The source image stays on
+`Template.storage`. The effective destination (`VM.storage`) defaults to
+the template storage. Explicitly setting that same storage preserves the
+ownership marker. A different value selects a new allocation, never a
+migration of an existing guest.
 
 Set `VM.boot_disk` to a `BootDisk` to manage discard, SSD emulation and
 the I/O thread on `scsi0`. For example, `BootDisk(discard=True, ssd=True)`
@@ -50,8 +59,9 @@ rack = ManagedProvider(
 
 Implement the site functions in the calling application. Hooks are trusted Python
 and must raise on failure. Keep credentials and raw diagnostics out of exceptions.
-Bind configuration to the exact name, address, UUID and provider allocation
-(`VerifiedHost.external_id`). Talos calls `configure`
+Bind configuration to the exact name, address and provider allocation
+(`VerifiedHost.external_id`). VMs carry their SMBIOS UUID in `machine_id`.
+An LXC carries its MAC in `mac` and has no machine UUID. Talos calls `configure`
 once per running host build and `verify` after configuration and on explicit
 admission. Hooks run under the same lock as the lifecycle. A direct convergence
 command should take `exclusive(lock)` and use `running_uuid(infrastructure, name)`
@@ -64,6 +74,26 @@ The default `on_create="standby"` requires explicit admission. Choosing
 `"serving"` requires at least one member. Atlas commands for `monitoring` and VM
 `allocation` are checked against the catalog before provider access.
 Adapters own their credentials and must never call the lifecycle recursively.
+
+## Site-owned reservations
+
+Hold `exclusive(lock)` across reservation and mutation. In
+`with provider_api(provider, secrets) as api`, call
+`ensure_image(provider, api, image)` for the chosen placement and
+`occupied(provider, api, node)` to collect guest IDs, names, MACs, addresses
+and residual volumes. The snapshot includes pending guest settings. Reading
+all guest volumes requires complete storage visibility on the cluster.
+The inventory service must atomically reserve the name and resources, enforce
+request idempotency and serialize competing owners. Talos does not persist
+reservations.
+
+Use `host_action(infrastructure, action, name)` under the same lock to dispatch
+the confirmed reservation. Both `create` and `verify` return a `VerifiedHost`
+after final identity checks. Reserve `create` for incomplete builds and
+`verify` for a read-only check of a completed build. Keep the verification
+hook read-only for that action. Persist completion only after success.
+`status` returns the observed settings and power state. A read failure does
+not establish absence.
 
 ## Host lifecycle
 
@@ -84,9 +114,21 @@ resumes at cleanup. Keep site hooks safe to repeat after a failure.
 
 Only a matching offline clone carrying the initialization marker can resume
 disk and Cloud-Init setup. Keep routing members disabled and drained before
-first boot. Verify SSH host keys independently. A failed SSH verification
-leaves the VM available for inspection. Repeat `host-ctl create HOST` after
-establishing trust. Site code verifies the guest platform and application assignments before convergence.
+first boot. Set `VM.mac` to the reserved, locally administered unicast address.
+For a new reservation with both bootstrap and allocation callbacks, a fully
+configured unbound clone can retry its interrupted first start. The reservation
+hook must reject any already bound guest. Pin the bound UUID in
+`VM.expected_machine_id` before any subsequent power or provisioning action.
+
+A site's `Recipe.bootstrap(host, api)` runs after binding and before convergence.
+Call `host_public_key(api, node, kind, vmid)` over the authenticated provider
+connection. For `qemu`, the guest agent must already be running and its file
+read operation permitted. For `lxc`, the pinned first-boot image must emit a
+line starting with `TALOS-HOST-KEY ` followed by the Ed25519 public key on
+the guest console until enrollment. This path requires console access and
+refuses shell mode. Pin the returned public key against the verified instance,
+confirm it during SSH authentication and reject changed pins. A timeout leaves
+the guest available for inspection. Never place host private keys in an image.
 
 For initial admission, the VM description carries the allocation fingerprint
 and a pending marker bound to the clone UUID. A failed build can resume this
@@ -96,6 +138,26 @@ also cancels pending admission. Updates check the Proxmox configuration digest
 and require VM configuration privileges. A subsequent build preserves the existing membership.
 `start` never admits traffic. Use `host-ctl in HOST` to return from maintenance.
 
+## Additional storage
+
+Declare `VM.data_disks` as an ordered tuple of `DataDisk` values from
+`scsi1` onwards. Each has a storage, size in GiB and unique serial.
+Set `discard`, `ssd` and `iothread` independently. Any I/O thread requires
+the single VirtIO SCSI controller. Declare LXC `mounts` with `MountPoint`
+values from `mp0` onwards. Use dedicated, non-overlapping guest data paths.
+Only Proxmox-managed storage can supply these volumes.
+
+For a VM with an explicit MAC, separate root storage or additional disks, and for
+managed containers, `VerifiedHost.volumes` carries slot and volume ID pairs.
+Store the IDs before initializing any filesystem. Supply `expected_root_volume`
+for the boot disk or root filesystem and `volume_id` for every additional
+device on subsequent operations. Talos never formats guest filesystems.
+The site must independently confirm new, empty devices before initialization.
+
+Volumes default to `retain=True`, which blocks deletion of the guest.
+Only dedicated volumes declared disposable at creation can be deleted
+with the guest, after the site has pinned every additional volume ID.
+
 ## Externally attached storage
 
 Create the VM with its boot disk first. After attaching a dedicated disk to
@@ -103,7 +165,9 @@ Create the VM with its boot disk first. After attaching a dedicated disk to
 `external_scsi1`. Refresh the controller before reapplying configuration.
 Talos checks the attachment without changing the original clone identity.
 A missing or different volume blocks convergence. An allocation with this
-field cannot be cloned or deleted by Talos. Other extra disks remain disallowed.
+field cannot be cloned or deleted by Talos. To verify the additional device
+settings on this VM, declare one retained `DataDisk` with the exact same
+`volume_id` as `external_scsi1`. This preserves the original VM marker.
 
 ## Monitoring
 
@@ -225,7 +289,8 @@ site supplies a pinned distribution build and recipe digest. Its
 gzip archive at the requested path. Sites can supply an optional
 `image_cli` resolver for `image-ctl resolve FAMILY` to print candidate inputs.
 
-Publish with `image-ctl create IMAGE` before creating containers. Talos submits
+Publish with `image-ctl create IMAGE` or let a managed recipe prepare a
+missing placement during creation. Talos submits
 the archive SHA-256 for Proxmox to verify on upload. Keep the controller's
 `state_dir` across releases. Later checks compare the receipt with the
 placement and the storage listing's size and ctime. The API cannot attest
@@ -237,8 +302,10 @@ MAC, `host-ctl create` calls the provider's `container_allocation(action, ct)`
 hook to reserve the slot before creation and bind it after boot. On retry,
 `resume` must verify the reservation before Talos can start a stopped container.
 Raise OperationError on any ownership mismatch. Without a MAC the allocation
-is only eligible for `stage`. Neither path provisions services or accepts
-an SSH host key. See the registered container operations below.
+is only eligible for `stage`. A managed recipe continues to bootstrap,
+configuration, verification and monitoring after binding. Unmanaged legacy
+container definitions require a published image and stop at binding.
+Container recipes use explicit service admission.
 
 ### Registered container operations
 
@@ -254,7 +321,7 @@ operator responsibility.
 For `delete`, supply the original `Container` and independently verify
 the binding in the site's allocation callback. `authorize` must return
 `bound` or `deleting`. The container must be stopped with the original
-configuration, a single dedicated root disk, and no snapshots or protection.
+configuration, known disposable volumes, and no snapshots or protection.
 The site must durably record `begin-delete` before removal and retain that
 intent until `release` finishes. Retry a lost response with the same inputs.
 A missing guest can only be released with a recorded deletion and confirmed

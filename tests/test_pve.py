@@ -15,7 +15,9 @@ from talos import (
     ConfigurationError,
     Container,
     ContainerTemplate,
+    DataDisk,
     Host,
+    MountPoint,
     ProxmoxProvider,
     Recipe,
     RegisteredContainer,
@@ -24,9 +26,13 @@ from talos import (
     VerifiedHost,
     allocation,
     cli,
+    ensure_image,
     guests,
+    host_action,
     image_name,
     lifecycle,
+    occupied,
+    provider_api,
     running_uuid,
 )
 from talos.errors import OperationError
@@ -48,6 +54,7 @@ class Cluster:
     def __init__(self):
         self.containers = ()
         self.container_images = ()
+        self.container_recipes = {}
         self.allocation_steps = []
         self.binding = "bound"
         self.archives = []
@@ -93,6 +100,7 @@ class Cluster:
         self.requests = []
         self.secrets = []
         self.available = 100 * 1024**3
+        self.bulk_available = 50 * 1024**3
         self.vlan_aware = False
 
     def allocate_container(self, step, ct):
@@ -162,6 +170,12 @@ class Cluster:
                     "avail": self.available,
                 },
                 {
+                    "storage": "bulk",
+                    "active": 1,
+                    "content": "images",
+                    "avail": self.bulk_available,
+                },
+                {
                     "storage": "local",
                     "active": 1,
                     "content": "import,vztmpl",
@@ -170,10 +184,21 @@ class Cluster:
             ]
         if path.endswith("/content"):
             if "vmid" in params:
-                return [r for r in self.volumes if r["vmid"] == int(params["vmid"])]
-            if params["content"] == "vztmpl":
+                return [
+                    r
+                    for r in self.volumes
+                    if r["vmid"] == int(params["vmid"])
+                    and r["volid"].startswith(path.split("/")[-2] + ":")
+                ]
+            if params.get("content") == "vztmpl":
                 return self.archives
-            return self.imports if params["content"] == "import" else self.volumes
+            if params.get("content") == "import":
+                return self.imports
+            return [
+                r
+                for r in self.volumes
+                if r["volid"].startswith(path.split("/")[-2] + ":")
+            ]
         if path.endswith("/snapshot"):
             return self.snapshots
         if path.endswith("/network"):
@@ -196,6 +221,13 @@ class Cluster:
             return {"status": "stopped", "exitstatus": self.exitstatus}
         raise AssertionError(path)
 
+    def allocate(self, vmid, key, definition):
+        size, flags = definition.split(",", 1)
+        store, gib = size.split(":")
+        volid = f"{store}:vm-{vmid}-disk-1"
+        self.volumes.append(dict(vmid=vmid, volid=volid))
+        self.configs[vmid][key] = f"{volid},size={gib}G,{flags}"
+
     def write(self, path, data):
         if path.endswith("/upload"):
             return "UPID:node1:upload:"
@@ -216,6 +248,9 @@ class Cluster:
                 else data["net0"] + ",hwaddr=AA:BB:CC:DD:EE:FF",
             )
             self.volumes.append(dict(vmid=vmid, volid=f"fast:vm-{vmid}-disk-0"))
+            if "mp0" in data:
+                self.allocate(110, "mp0", data["mp0"])
+
         elif path.endswith("/download-url"):
             self.imports.append(
                 {
@@ -233,14 +268,15 @@ class Cluster:
             self.rows.append(
                 {"node": "node1", "vmid": vmid, "type": "qemu", "name": data["name"]}
             )
+            store = data.get("storage", "fast")
             self.configs[vmid] = {
                 **(self.configs.get(9000, {})),
                 **data,
                 "template": 0,
                 "smbios1": "uuid=" + UUID,
                 "digest": "first",
-                "scsi0": "fast:disk,size=5G",
-                "ide2": f"fast:vm-{vmid}-cloudinit,media=cdrom",
+                "scsi0": f"{store}:disk,size=5G",
+                "ide2": f"{store}:vm-{vmid}-cloudinit,media=cdrom",
             }
         elif path.endswith("/template"):
             vmid = int(path.split("/")[-2])
@@ -254,7 +290,10 @@ class Cluster:
         elif path.endswith("/resize"):
             assert data["digest"] == "first"
             self.configs[110].update(
-                digest="resized", scsi0="fast:disk,size=" + data["size"]
+                digest="resized",
+                scsi0=self.configs[110]["scsi0"].split(",")[0]
+                + ",size="
+                + data["size"],
             )
         elif path.endswith("/config"):
             conf = self.configs[110]
@@ -264,6 +303,17 @@ class Cluster:
                 conf["digest"] = "enrolled"
                 return None
             conf.update(data)
+            if "scsi1" in data:
+                self.allocate(110, "scsi1", data["scsi1"])
+            if (
+                "scsi1" in data
+                or "virtio=" in data["net0"]
+                or conf["scsi0"].startswith("bulk:")
+            ):
+                self.volumes.extend(
+                    dict(vmid=110, volid=conf[k].split(",")[0])
+                    for k in ("scsi0", "ide2")
+                )
             for key in ("cores", "onboot", "ciupgrade"):
                 conf[key] = int(data[key])
             conf["net0"] = data["net0"].replace("virtio,", "virtio=AA:BB:CC:DD:EE:FF,")
@@ -317,6 +367,7 @@ def pve(environment, monkeypatch):
                 containers=cluster.containers,
                 container_images=cluster.container_images,
                 container_allocation=cluster.allocate_container,
+                container_recipes=cluster.container_recipes,
             ),
             *cluster.extra,
         ]
@@ -1662,3 +1713,390 @@ def test_missing_container_requires_retirement_record(created):
     created.volumes.clear()
     assert created.run("delete", "resolver") == 0
     assert not created.writes and created.binding == "released"
+
+
+def test_recipe_container_prepares_image_and_runs_the_shared_lifecycle(
+    shared, environment
+):
+    class Site(shared.recipe):
+        def verify(self, host):
+            shared.delegated.append(("verify", host))
+
+    def bootstrap(host, api):
+        assert api.get("/nodes/node1/lxc/110/status/current")["status"] == "running"
+        assert shared.allocation_steps[-1] == "bind"
+        shared.delegated.append(("bootstrap", host))
+
+    shared.container_recipes["resolver"] = Site(
+        routes={}, bootstrap=bootstrap, monitoring="watch"
+    )
+    host = host_action(environment.build(), "create", "resolver")
+    assert host == VerifiedHost(
+        "resolver",
+        "192.0.2.10",
+        None,
+        "demo/node1/110",
+        mac="02:11:22:33:44:55",
+        volumes=(("rootfs", "fast:vm-110-disk-0"),),
+    )
+    assert shared.delegated == [
+        ("bootstrap", host),
+        ("configure", host),
+        ("verify", host),
+        (
+            "watch",
+            "register",
+            "demo/node1/110/lxc:02:11:22:33:44:55",
+            host.name,
+            host.address,
+        ),
+        (
+            "watch",
+            "verify",
+            "demo/node1/110/lxc:02:11:22:33:44:55",
+            host.name,
+            host.address,
+        ),
+    ]
+    writes = list(shared.writes)
+    assert len(shared.archives) == 1
+    assert host_action(environment.build(), "verify", "resolver") == host
+    assert shared.writes == writes and shared.delegated[-2:] == [
+        ("verify", host),
+        (
+            "watch",
+            "verify",
+            "demo/node1/110/lxc:02:11:22:33:44:55",
+            host.name,
+            host.address,
+        ),
+    ]
+    shared.running = False
+    assert shared.run("verify", "resolver") == 1
+    assert shared.writes == writes
+
+
+def test_untrusted_container_never_configures_or_reallocates(shared):
+    def reject(host, api):
+        raise OperationError("host key mismatch")
+
+    shared.container_recipes["resolver"] = shared.recipe(routes={}, bootstrap=reject)
+    assert shared.run("create", "resolver") == 1
+    assert not shared.delegated
+    shared.container_recipes["resolver"] = shared.recipe(routes={})
+    writes = list(shared.writes)
+    assert shared.run("create", "resolver") == 0
+    assert shared.writes == writes
+    assert shared.allocation_steps == ["reserve", "bind", "resume", "bind"]
+
+
+def test_pinned_container_mount_survives_retry_and_obeys_retention(shared, environment):
+    mount = MountPoint(storage="fast", size_gib=12, path="/srv/archive")
+    shared.containers = (replace(shared.containers[0], mounts=(mount,)),)
+    shared.container_recipes["resolver"] = shared.recipe(routes={})
+    host = host_action(environment.build(), "create", "resolver")
+    pin = dict(host.volumes)["mp0"]
+    assert pin == "fast:vm-110-disk-1"
+    shared.containers = (
+        replace(shared.containers[0], mounts=(replace(mount, volume_id=pin),)),
+    )
+    writes = list(shared.writes)
+    assert shared.run("create", "resolver") == 0
+    shared.running = False
+    assert shared.run("delete", "resolver") == 1
+    shared.configs[110]["mp0"] = "fast:other,mp=/srv/archive,size=12G"
+    assert shared.run("start", "resolver") == 1
+    assert shared.writes == writes
+
+
+def test_mount_declarations_reject_overlapping_paths_and_host_binds(shared):
+    a = MountPoint(storage="fast", size_gib=3, path="/srv/app")
+    with pytest.raises(ConfigurationError):
+        replace(shared.containers[0], mounts=(a, replace(a, path="/srv/app/logs")))
+    with pytest.raises(ConfigurationError):
+        replace(a, volume_id="/etc/shadow")
+    with pytest.raises(ConfigurationError):
+        replace(a, path="/srv/../etc")
+
+
+def test_vm_disk_mac_and_ssh_bootstrap_are_verified_before_configuration(
+    pve, environment
+):
+    disk = DataDisk(
+        storage="fast", size_gib=12, serial="logs-110", discard=True, iothread=True
+    )
+    pve.vms["worker"].update(mac="02:11:22:33:44:55", data_disks=(disk,))
+    pve.policy["bootstrap"] = lambda host, api: pve.delegated.append(
+        ("bootstrap", host)
+    )
+    host = host_action(environment.build(), "create", "worker")
+    assert host.machine_id == UUID and host.mac is None
+    assert pve.delegated == [("bootstrap", host), ("configure", host)]
+    assert dict(host.volumes)["scsi1"] == "fast:vm-110-disk-1"
+    conf = pve.configs[110]
+    assert conf["scsihw"] == "virtio-scsi-single"
+    assert (
+        conf["scsi1"]
+        == "fast:vm-110-disk-1,size=12G,serial=logs-110,discard=on,iothread=1"
+    )
+    assert conf["net0"] == "virtio=02:11:22:33:44:55,bridge=vnet1"
+    writes = list(pve.writes)
+    pve.vms["worker"]["data_disks"] = (
+        replace(disk, volume_id=dict(host.volumes)["scsi1"]),
+    )
+    assert host_action(environment.build(), "verify", "worker") == host
+    assert host_action(environment.build(), "status", "worker")["volumes"] == dict(
+        host.volumes
+    )
+    pve.policy["allocation"] = "site-ownership"
+    assert pve.run("delete", "worker") == 2
+    for key in ("net0", "scsi1"):
+        before = conf[key]
+        conf[key] = before.replace("disk-1", "disk-2").replace("44:55", "44:66")
+        assert pve.run("create", "worker") == 1
+        conf[key] = before
+    assert pve.writes == writes
+
+
+def test_vm_combined_disk_capacity_blocks_clone(pve):
+    pve.vms["worker"]["data_disks"] = (
+        DataDisk(storage="fast", size_gib=90, serial="logs"),
+    )
+    assert pve.run("create", "worker") == 1
+    assert 110 not in pve.configs
+
+
+def test_vm_keeps_registry_allocation_until_disks_are_absent(pve, monkeypatch):
+    disk = DataDisk(storage="fast", size_gib=4, serial="cache", retain=False)
+    pve.vms["worker"]["data_disks"] = (disk,)
+    assert pve.run("create", "worker") == 0
+    pve.vms["worker"]["data_disks"] = (replace(disk, volume_id="fast:vm-110-disk-1"),)
+    proof = dict(target=INCARNATION, address="192.0.2.10", state="bound")
+
+    def allocation(action, *args):
+        if action == "begin-delete":
+            proof["state"] = "deleting"
+        if action == "release":
+            proof["state"] = "released"
+        return proof
+
+    pve.policy["allocation"] = allocation
+    write = pve.write
+
+    def keep(path, data):
+        result = write(path, data)
+        if path.endswith("/110"):
+            pve.volumes.append(dict(vmid=110, volid="fast:vm-110-disk-1"))
+        return result
+
+    monkeypatch.setattr(pve, "write", keep)
+    assert pve.run("delete", "worker") == 1
+    assert proof["state"] == "deleting" and 110 not in pve.configs
+    pve.volumes = [r for r in pve.volumes if r["vmid"] != 110]
+    assert pve.run("delete", "worker") == 0 and proof["state"] == "released"
+
+
+def test_allocation_lists_pending_and_orphan_resources_and_prepares_one_image(
+    pve, environment, monkeypatch
+):
+    site = environment.build()
+    source = site.providers["proxmox"]
+    read = pve.read
+
+    def pending(path, params):
+        if path.endswith("/111/config"):
+            if params["current"] == "1":
+                return {
+                    "name": "server01",
+                    "net0": "virtio=02:11:22:33:44:AA",
+                    "ipconfig0": "ip=192.0.2.12/24",
+                }
+            return {
+                "name": "server02",
+                "net0": "virtio=02:11:22:33:44:BB",
+                "ipconfig0": "ip=192.0.2.13/24",
+            }
+        return read(path, params)
+
+    monkeypatch.setattr(pve, "read", pending)
+    with provider_api(source, site.secrets) as api:
+        ensure_image(source, api, source.templates[0])
+        writes = list(pve.writes)
+        ensure_image(source, api, source.templates[0])
+        pve.rows.append(dict(type="qemu", node="node1", vmid=111, name="server01"))
+        pve.volumes.append(dict(vmid=120, volid="fast:vm-120-disk-0"))
+        result = occupied(source, api, "node1")
+        assert result["ids"] == {9000, 111, 120}
+        assert result["names"] == {"server01", "server02", "fc45"}
+        assert result["macs"] == {"02:11:22:33:44:aa", "02:11:22:33:44:bb"}
+        assert result["addresses"] == {"192.0.2.12", "192.0.2.13"}
+        assert pve.writes == writes
+
+
+def test_pinned_boot_disk_replacement_blocks_power_or_registration(pve):
+    pve.vms["worker"]["mac"] = "02:11:22:33:44:55"
+    assert pve.run("create", "worker") == 0
+    pve.vms["worker"]["expected_root_volume"] = "fast:disk"
+    assert pve.run("verify", "worker") == 0
+    pve.configs[110]["scsi0"] = "fast:other,size=16G"
+    writes = list(pve.writes)
+    assert pve.run("verify", "worker") == 1
+    assert pve.run("stop", "worker") == 1
+    assert pve.writes == writes
+
+
+def test_pinned_container_replacement_requires_recovery(created):
+    created.containers = (
+        replace(created.containers[0], expected_root_volume="fast:vm-110-disk-0"),
+    )
+    assert created.run("create", "resolver") == 0
+    created.configs[110]["rootfs"] = "fast:other,size=16G"
+    assert created.run("create", "resolver") == 1
+    created.running = False
+    assert created.run("delete", "resolver") == 1
+    assert not created.writes
+
+
+def test_vm_resume_checks_reservation_before_first_start_and_never_restarts_bound_guest(
+    pve, monkeypatch
+):
+    actions = []
+    pve.vms["worker"]["mac"] = "02:11:22:33:44:55"
+    pve.policy.update(
+        bootstrap=lambda host, api: None,
+        allocation=lambda action, *_: actions.append(action),
+    )
+    write = pve.write
+
+    def interrupt(path, data):
+        if path.endswith("/status/start"):
+            raise RuntimeError("connection failed")
+        return write(path, data)
+
+    monkeypatch.setattr(pve, "write", interrupt)
+    assert pve.run("create", "worker") == 1 and not pve.running
+    monkeypatch.setattr(pve, "write", write)
+    assert pve.run("create", "worker") == 0 and pve.running
+    assert actions == ["reserve", "reserve", "bind"]
+    pve.vms["worker"]["expected_machine_id"] = UUID
+    pve.running = False
+    writes = list(pve.writes)
+    assert pve.run("create", "worker") == 1 and not pve.running
+    pve.configs[110]["smbios1"] = "uuid=" + UUID[::-1]
+    assert pve.run("start", "worker") == 1
+    assert pve.writes == writes
+
+
+def test_disposable_container_volume_requires_a_pin_and_cleanup_before_release(
+    shared, environment
+):
+    mount = MountPoint(storage="fast", size_gib=12, path="/srv/cache", retain=False)
+    shared.containers = (replace(shared.containers[0], mounts=(mount,)),)
+    shared.container_recipes["resolver"] = shared.recipe(routes={}, monitoring="watch")
+    host = host_action(environment.build(), "create", "resolver")
+    shared.running = False
+    assert shared.run("delete", "resolver") == 1
+    ids = dict(host.volumes)
+    shared.containers = (
+        replace(
+            shared.containers[0],
+            mounts=(replace(mount, volume_id=ids["mp0"]),),
+            expected_root_volume=ids["rootfs"],
+        ),
+    )
+    assert shared.run("delete", "resolver") == 0
+    assert shared.delegated[-1][:2] == ("watch", "unregister")
+    assert shared.binding == "released" and not shared.volumes
+
+
+def test_external_scsi1_can_require_exact_legacy_disk_settings_without_adoption(pve):
+    vm = pve.vms["worker"]
+    vm["boot_disk"] = BootDisk(discard=True, iothread=True, ssd=True)
+    assert pve.run("create", "worker") == 0
+    writes = list(pve.writes)
+    volume = "fast:110/vm-110-disk-0.raw"
+    vm["external_scsi1"] = volume
+    config = pve.configs[110]
+    config["scsi1"] = volume + ",size=100G,discard=on,iothread=1,serial=vector-worker"
+    policy = DataDisk(
+        storage="fast",
+        size_gib=100,
+        serial="vector-worker",
+        discard=True,
+        iothread=True,
+        volume_id=volume,
+    )
+    vm["data_disks"] = (policy,)
+    assert pve.run("verify", "worker") == 0
+    for key, value in (
+        ("size_gib", 99),
+        ("serial", "wrong"),
+        ("ssd", True),
+        ("iothread", False),
+        ("discard", False),
+    ):
+        vm["data_disks"] = (replace(policy, **{key: value}),)
+        assert pve.run("verify", "worker") == 1
+    for invalid in (
+        replace(policy, volume_id=None),
+        replace(policy, retain=False),
+        replace(policy, volume_id="fast:other"),
+    ):
+        vm["data_disks"] = (invalid,)
+        assert pve.run("verify", "worker") == 2
+    assert pve.writes == writes
+
+
+def test_full_clone_destination_independent_of_template_through_delete(
+    pve, environment
+):
+    vm = pve.vms["worker"]
+    vm.update(root_storage="bulk", boot_disk=BootDisk(discard=True))
+    host = host_action(environment.build(), "create", "worker")
+    assert dict(host.volumes) == {"scsi0": "bulk:disk"}
+    (clone,) = [data for _, path, data in pve.writes if path.endswith("/clone")]
+    assert clone["storage"] == "bulk" and clone["full"] == "1"
+    assert pve.configs[110]["ide2"].startswith("bulk:")
+    assert pve.configs[110]["scsi0"] == "bulk:disk,size=16G,discard=on"
+    template = pve.configs[9000].copy()
+    assert template["scsi0"].startswith("fast:")
+    vm.update(expected_root_volume="fast:disk")
+    assert pve.run("verify", "worker") == 2
+    vm.update(expected_root_volume="bulk:disk")
+    assert pve.run("verify", "worker") == 0
+    proof = dict(target=INCARNATION, address="192.0.2.10", state="bound")
+
+    def allocation(action, *args):
+        if action == "begin-delete":
+            proof["state"] = "deleting"
+        if action == "release":
+            proof["state"] = "released"
+        return proof
+
+    pve.policy["allocation"] = allocation
+    assert pve.run("delete", "worker") == 0 and proof["state"] == "released"
+    assert pve.configs[9000] == template and all(r["vmid"] == 9000 for r in pve.volumes)
+
+
+def test_destination_capacity_includes_other_volumes_on_that_storage(pve):
+    vm = pve.vms["worker"]
+    vm.update(
+        root_storage="bulk",
+        data_disks=(DataDisk(storage="bulk", size_gib=35, serial="logs"),),
+    )
+    assert pve.run("create", "worker") == 1 and 110 not in pve.configs
+    assert not any(path.endswith("/clone") for _, path, _ in pve.writes)
+    vm["data_disks"] = (DataDisk(storage="fast", size_gib=35, serial="logs"),)
+    assert pve.run("create", "worker") == 0
+
+
+def test_explicit_template_storage_preserves_legacy_marker(pve):
+    assert pve.run("create", "worker") == 0
+    writes = list(pve.writes)
+    pve.vms["worker"]["root_storage"] = "fast"
+    assert pve.run("verify", "worker") == 0
+    pve.vms["worker"]["root_storage"] = "bulk"
+    assert pve.run("create", "worker") == 1
+    pve.vms["worker"]["root_storage"] = ""
+    assert pve.run("create", "worker") == 2
+    assert pve.writes == writes

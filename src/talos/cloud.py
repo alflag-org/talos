@@ -7,6 +7,7 @@ import re
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from ipaddress import IPv4Address, IPv4Interface
+from uuid import UUID
 
 from .errors import ConfigurationError
 
@@ -59,6 +60,56 @@ class BootDisk:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class DataDisk(BootDisk):
+    """An ordered SCSI data device. A pinned ID is never an allocation request."""
+
+    storage: str
+    size_gib: int
+    serial: str
+    retain: bool = True
+    volume_id: str | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        label(self.serial, "data disk serial", r"[A-Za-z0-9._-]{1,20}")
+        validate_storage(self)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MountPoint:
+    """A Proxmox-managed container volume, never a host bind mount."""
+
+    storage: str
+    size_gib: int
+    path: str
+    retain: bool = True
+    volume_id: str | None = None
+
+    def __post_init__(self):
+        validate_storage(self)
+        label(self.path, "mount path", r"(?:/[a-zA-Z0-9_][-a-zA-Z0-9_.]*)+")
+        require(
+            self.path.split("/")[1] in {"srv", "mnt", "opt", "data", "var"}
+            and self.path
+            not in {"/srv", "/mnt", "/opt", "/var", "/var/lib", "/var/log"},
+            "unsafe mount point",
+        )
+
+
+def validate_storage(disk):
+    label(disk.storage, "storage")
+    number(disk.size_gib, 1, 65536, "volume size")
+    require(type(disk.retain) is bool, "volume retention")
+    validate_volume_id(disk.storage, disk.volume_id)
+
+
+def validate_volume_id(storage, volume):
+    if volume is not None:
+        label(volume, "volume ID", re.escape(storage) + r":[A-Za-z0-9_./-]+")
+        require(".." not in volume, "volume ID")
+
+
 @dataclass(frozen=True)
 class VM:
     name: str
@@ -76,14 +127,37 @@ class VM:
     vlan_id: int | None = None
     cpu_model: str | None = None
     boot_disk: BootDisk | None = None
+    mac: str | None = None
+    data_disks: tuple[DataDisk, ...] = ()
+    expected_root_volume: str | None = None
+    expected_machine_id: str | None = None
+    root_storage: str | None = None
+
+    @property
+    def storage(self) -> str:
+        return self.template.storage if self.root_storage is None else self.root_storage
 
 
 def identity(target):
     allocation = asdict(target)
+    if isinstance(target, VM) and target.storage == target.template.storage:
+        allocation.pop("root_storage")
     # An externally attached volume can be declared after the original clone.
-    allocation.pop("external_scsi1", None)
+    if allocation.pop("external_scsi1", None):
+        # Existing VMs can start checking flags on the same retained volume.
+        allocation.pop("data_disks", None)
+    allocation.pop("expected_root_volume", None)
+    allocation.pop("expected_machine_id", None)
     # Tuning the same disk must not reassign the VM or change its ownership marker.
     allocation.pop("boot_disk", None)
+    for field in ("data_disks", "mounts"):
+        if not allocation.get(field):
+            allocation.pop(field, None)
+            continue
+        # The volume IDs are unknown at reservation time and pinned after first boot.
+        for disk in allocation[field]:
+            for prop in ("volume_id", "iothread", "discard", "ssd"):
+                disk.pop(prop, None)
     # Optional settings must not change existing ownership markers.
     for key in ("vlan_id", "cpu_model", "mac", "image"):
         if allocation.get(key) is None:
@@ -149,6 +223,29 @@ def validate_vm(vm, templates):
     validate_network(vm)
     if vm.cpu_model is not None:
         label(vm.cpu_model, "cpu_model")
+    label(vm.storage, "root storage")
+    validate_volume_id(vm.storage, vm.expected_root_volume)
+    if vm.expected_machine_id is not None:
+        uid = UUID(vm.expected_machine_id)
+        require(uid.int and str(uid) == vm.expected_machine_id, "VM identity")
+    if vm.mac is not None:
+        label(vm.mac, "unicast MAC", r"[0-9a-f][26ae](?::[0-9a-f]{2}){5}")
+    require(
+        isinstance(vm.data_disks, tuple)
+        and len(vm.data_disks) <= 30
+        and all(isinstance(d, DataDisk) for d in vm.data_disks)
+        and len({d.serial for d in vm.data_disks}) == len(vm.data_disks)
+        and (
+            not vm.external_scsi1
+            or not vm.data_disks
+            or (
+                len(vm.data_disks) == 1
+                and vm.data_disks[0].volume_id == vm.external_scsi1
+                and vm.data_disks[0].retain
+            )
+        ),
+        "data disks",
+    )
     if vm.external_scsi1 is not None:
         label(
             vm.external_scsi1,

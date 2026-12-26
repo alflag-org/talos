@@ -32,14 +32,17 @@ class HostLifecycle:
         )
 
     def execute(self, action):
-        ACTIONS[action](self)
+        return ACTIONS[action](self)
 
     def verified_host(self, identity):
+        mac = getattr(self.machine, "mac", None)
         return VerifiedHost(
             self.host.name,
             self.host.address,
-            identity.rsplit("/", 1)[1],
+            None if mac else identity.rsplit("/", 1)[1],
             self.host.external_id,
+            mac=mac,
+            volumes=getattr(self.machine, "volumes", ()),
         )
 
     def verify(self, identity):
@@ -76,6 +79,15 @@ class HostLifecycle:
 
     def create(self):
         identity = self.prepare()
+        if self.recipe.bootstrap:
+            with self.run.step("host.bootstrap"):
+                self.machine.identity(running=True, expected=identity)
+                self.run.write(
+                    "verify guest bootstrap",
+                    self.recipe.bootstrap,
+                    self.verified_host(identity),
+                    self.machine.api,
+                )
         with self.run.step("host.configure"):
             self.machine.identity(running=True, expected=identity)
             self.run.write(
@@ -89,13 +101,30 @@ class HostLifecycle:
         self.monitoring("register", identity)
         self.monitoring("verify", identity)
         self.finish_create(identity)
+        self.machine.identity(running=True, expected=identity)
+        return self.verified_host(identity)
+
+    def verify_current(self):
+        """Recheck a completed instance without preparing it or changing traffic."""
+        identity = self.machine.identity(running=True)
+        self.verify(identity)
+        self.monitoring("verify", identity)
+        self.machine.identity(running=True, expected=identity)
+        return self.verified_host(identity)
 
     def prepare(self):
-        self.machine.prepare(
+        unbound_clone = self.machine.prepare(
             self.run,
             enroll=self.recipe.on_create == "serving",
             before_clone=self.before_clone,
         )
+        if unbound_clone and self.recipe.bootstrap and self.allocation:
+            # The site reservation hook must reject any already bound guest.
+            _, state = self.machine.current(unbound_clone)
+            if state == "stopped":
+                self.before_clone()
+                with self.run.step("infra.first-boot"):
+                    self.machine.power(self.run, True, unbound_clone)
         with self.run.step("placement.identity"):
             identity = self.machine.identity(running=True)
             if self.allocation:
@@ -267,6 +296,7 @@ class HostLifecycle:
 
 ACTIONS = {
     "create": HostLifecycle.create,
+    "verify": HostLifecycle.verify_current,
     "start": HostLifecycle.start,
     "stop": HostLifecycle.stop,
     "in": HostLifecycle.service_in,
