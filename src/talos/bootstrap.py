@@ -73,6 +73,8 @@ def _console_key(api, path, deadline):
     logger.disabled = True
     try:
         port, user, ticket = data["port"], data["user"], data["ticket"]
+        if isinstance(port, str) and port.isascii() and port.isdecimal():
+            port = int(port)
         if (
             type(port) is not int
             or not 1 <= port <= 65535

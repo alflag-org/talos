@@ -69,8 +69,10 @@ def test_guest_agent_timeout(monkeypatch):
         host_public_key(SimpleNamespace(get=unavailable), "demo", "qemu", 116)
 
 
-@pytest.fixture
-def console():
+@pytest.fixture(params=[5901, "5901"])
+def console(request):
+    port = request.param
+
     def handler(request):
         if request.method == "GET":
             assert request.url.path == "/api2/json/nodes/demo/lxc/116/config"
@@ -85,7 +87,7 @@ def console():
                 "data": {
                     "user": "test@pve!test",
                     "ticket": "secret:ticket",
-                    "port": 5901,
+                    "port": port,
                 }
             },
         )
