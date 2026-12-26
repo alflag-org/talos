@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
@@ -33,6 +34,7 @@ from talos import (
     lifecycle,
     occupied,
     provider_api,
+    runner,
     running_uuid,
 )
 from talos.errors import OperationError
@@ -615,6 +617,68 @@ def test_clone_refuses_unsafe_source_or_target(pve, cause):
         pve.configs[9000]["cicustom"] = "local:snippets/override"
     assert pve.run("create", "worker") == 1
     assert len(pve.writes) == 3
+
+
+@pytest.mark.parametrize(
+    "fixture,action,name",
+    [
+        ("pve", "create", "worker"),
+        ("staging", "stage", "resolver-next"),
+    ],
+)
+def test_first_boot_waits_for_the_created_guest(
+    request, monkeypatch, fixture, action, name
+):
+    cluster = request.getfixturevalue(fixture)
+    read = cluster.read
+    sleeps = []
+
+    def lagging(path, params):
+        rows = read(path, params)
+        if path == "/cluster/resources" and 110 in cluster.configs and len(sleeps) < 3:
+            assert not cluster.running
+            if not sleeps:
+                return rows[:-1]
+            return [
+                *rows[:-1],
+                dict(rows[-1], name=None if len(sleeps) == 1 else "old"),
+            ]
+        return rows
+
+    monkeypatch.setattr(cluster, "read", lagging)
+    monkeypatch.setattr(runner.time, "sleep", sleeps.append)
+    assert cluster.run(action, name) == 0
+    assert len(sleeps) == 3
+    paths = [path.rsplit("/", 1)[-1] for _, path, _ in cluster.writes]
+    assert paths.count("clone" if action == "create" else "lxc") == 1
+    assert paths.count("start") == 1
+
+
+@pytest.mark.parametrize("conflict", ["duplicate", "vmid", "node", "type", "name"])
+def test_post_clone_conflict_leaves_guest_offline(pve, monkeypatch, conflict):
+    read = pve.read
+    sleeps = []
+
+    def conflicting(path, params):
+        rows = read(path, params)
+        if path != "/cluster/resources" or 110 not in pve.configs:
+            return rows
+        if conflict == "duplicate":
+            return [*rows, dict(rows[-1], vmid=111, name="WORKER")]
+        wrong = {"vmid": 111, "type": "lxc", "node": "node2", "name": "other"}
+        return [*rows[:-1], {**rows[-1], conflict: wrong[conflict]}]
+
+    monkeypatch.setattr(pve, "read", conflicting)
+    monkeypatch.setattr(
+        runner,
+        "time",
+        SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append),
+    )
+    assert pve.run("create", "worker") == 1
+    assert sum(sleeps) == (30 if conflict == "name" else 0)
+    assert pve.writes[-1][1].endswith("/resize")
+    assert "net0" not in pve.configs[110]
+    assert not pve.running
 
 
 def test_address_reserved_while_cloning_leaves_an_offline_guest(pve, monkeypatch):

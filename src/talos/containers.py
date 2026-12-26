@@ -18,7 +18,14 @@ from .cloud import (
 )
 from .container_images import ContainerImageRecipe
 from .errors import ConfigurationError, check
-from .guests import capacity, check_conflicts, cluster_guests, storage_volumes, task
+from .guests import (
+    capacity,
+    check_conflicts,
+    cluster_guests,
+    storage_volumes,
+    task,
+    wait_for_guest,
+)
 from .proxmox import properties
 
 
@@ -254,6 +261,7 @@ def launch(run, api, scope, ct, volume):
                 for i, m in enumerate(ct.mounts)
             },
         )
+        wait_for_guest(run, api, scope, ct, "lxc")
     first_boot(run, api, ct)
 
 
