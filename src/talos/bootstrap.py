@@ -8,6 +8,7 @@ from websockets.sync.client import connect
 
 from .cloud import label, number, public_key
 from .errors import ConfigurationError, OperationError, check
+from .guests import machine_id, volume
 
 _KEY_FILE = "/etc/ssh/ssh_host_ed25519_key.pub"
 _MARKER = b"TALOS-HOST-KEY "
@@ -38,7 +39,7 @@ def _agent_key(api, path, deadline):
     raise OperationError("guest agent did not provide an SSH host key before timeout")
 
 
-def _read_announcement(socket, deadline):
+def _console_lines(socket, deadline):
     # The initial OK and guest output can share a frame. Keep only incomplete lines.
     stream = socket.recv(timeout=10, decode=False)
     check(stream.startswith(b"OK"), "terminal authentication failed")
@@ -47,8 +48,7 @@ def _read_announcement(socket, deadline):
     while True:
         *lines, stream = stream.split(b"\n")
         for line in lines:
-            if line.startswith(_MARKER):
-                return _ed25519(line[len(_MARKER) :].rstrip(b"\r").decode("ascii"))
+            yield line.rstrip(b"\r")
         check(len(stream) < 65536, "invalid console line")
         now = time.monotonic()
         check(now < deadline, "guest did not announce an SSH host key before timeout")
@@ -61,12 +61,27 @@ def _read_announcement(socket, deadline):
             continue
 
 
-def _console_key(api, path, deadline):
-    check(
-        api.get(path + "/config", current=1).get("cmode", "tty") in {"tty", "console"},
-        "refusing a shell console during bootstrap",
-    )
-    data = api.call("POST", path + "/termproxy")
+def _cloud_init_key(lines):
+    # The console can also contain the operator's authorized keys. Only the
+    # complete host key block from cloud-init identifies the server.
+    inside = False
+    key = None
+    for line in lines:
+        if line == b"-----BEGIN SSH HOST KEY KEYS-----":
+            check(not inside, "ambiguous cloud-init host keys")
+            inside = True
+        elif inside and line == b"-----END SSH HOST KEY KEYS-----":
+            check(key is not None, "missing Ed25519 host key")
+            return key
+        elif inside and line.startswith(b"ssh-ed25519 "):
+            check(key is None, "ambiguous Ed25519 host key")
+            key = _ed25519(line.decode("ascii"))
+    raise OperationError("incomplete cloud-init host keys")
+
+
+def _console_key(api, path, deadline, *, serial=False):
+    options = {"data": {"serial": "serial0"}} if serial else {}
+    data = api.call("POST", path + "/termproxy", **options)
     # Keep the temporary ticket and API authorization inside the TLS connection.
     # Library debug logs otherwise include the request target and handshake headers.
     logger = logging.Logger("talos.console")
@@ -103,11 +118,42 @@ def _console_key(api, path, deadline):
             additional_headers={"Authorization": api.client.headers["authorization"]},
         ) as socket:
             socket.send(f"{user}:{ticket}\n")
-            return _read_announcement(socket, deadline)
+            lines = _console_lines(socket, deadline)
+            if serial:
+                return _cloud_init_key(lines)
+            for line in lines:
+                if line.startswith(_MARKER):
+                    return _ed25519(line[len(_MARKER) :].decode("ascii"))
     except Exception:
         raise OperationError(
             "could not verify the SSH host key via the guest console"
         ) from None
+
+
+def cloud_init_host_key(api, host):
+    """Read the first-boot announcement from a bound Proxmox VM's serial port."""
+    _, node, slot = host.external_id.split("/")
+    label(node, "node", r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
+    vmid = number(int(slot), 100, 999999999, "vmid")
+    path = f"/nodes/{node}/qemu/{vmid}"
+    root = dict(host.volumes).get("scsi0")
+
+    def verify_vm():
+        config = api.get(path + "/config", current=1)
+        check(
+            config.get("name") == host.name
+            and machine_id(config) == host.machine_id
+            and root
+            and volume(config, "scsi0") == root
+            and config.get("serial0") == "socket"
+            and config.get("vga") == "serial0",
+            "unexpected VM or serial console during bootstrap",
+        )
+
+    verify_vm()
+    key = _console_key(api, path, time.monotonic() + 300, serial=True)
+    verify_vm()
+    return key
 
 
 def host_public_key(api, node, kind, vmid):
@@ -119,5 +165,10 @@ def host_public_key(api, node, kind, vmid):
     if kind == "qemu":
         return _agent_key(api, path, deadline)
     if kind == "lxc":
+        check(
+            api.get(path + "/config", current=1).get("cmode", "tty")
+            in {"tty", "console"},
+            "refusing a shell console during bootstrap",
+        )
         return _console_key(api, path, deadline)
     raise ConfigurationError("unsupported guest platform")

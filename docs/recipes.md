@@ -121,9 +121,15 @@ hook must reject any already bound guest. Pin the bound UUID in
 `VM.expected_machine_id` before any subsequent power or provisioning action.
 
 A site's `Recipe.bootstrap(host, api)` runs after binding and before convergence.
-Call `host_public_key(api, node, kind, vmid)` over the authenticated provider
-connection. For `qemu`, the guest agent must already be running and its file
-read operation permitted. For `lxc`, the pinned first-boot image must emit a
+For a VM that prints its SSH host keys through cloud-init, call
+`cloud_init_host_key(api, host)` at first boot. It reads the complete host
+key block on the authenticated Proxmox serial0 console and checks the VM
+name, UUID and boot volume before and after the read. The announcement is
+not replayed if the console connects late.
+
+`host_public_key(api, node, kind, vmid)` also supports VM images with a
+running guest agent and permission to read the host public key file.
+For `lxc`, the pinned first-boot image must emit a
 line starting with `TALOS-HOST-KEY ` followed by the Ed25519 public key on
 the guest console until enrollment. This path requires console access and
 refuses shell mode. Pin the returned public key against the verified instance,
