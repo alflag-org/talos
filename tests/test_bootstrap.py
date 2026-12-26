@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from talos import OperationError, bootstrap, host_public_key
+from talos import (
+    OperationError,
+    VerifiedHost,
+    bootstrap,
+    cloud_init_host_key,
+    host_public_key,
+)
 from talos.proxmox import Proxmox
 
 KEY = (
@@ -144,3 +150,91 @@ def test_never_open_a_shell_console():
         host_public_key(
             SimpleNamespace(get=lambda *a, **k: {"cmode": "shell"}), "demo", "lxc", 116
         )
+
+
+BEGIN = b"-----BEGIN SSH HOST KEY KEYS-----"
+END = b"-----END SSH HOST KEY KEYS-----"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [KEY.encode(), BEGIN, END],
+        [BEGIN, b"ssh-ed25519 invalid", END],
+        [BEGIN, KEY.encode(), KEY.encode(), END],
+        [BEGIN, KEY.encode(), BEGIN, END],
+        [BEGIN, KEY.encode()],
+    ],
+)
+def test_cloud_init_requires_one_ed25519_key_in_a_complete_block(lines):
+    with pytest.raises(OperationError):
+        bootstrap._cloud_init_key(lines)
+
+
+@pytest.mark.parametrize("changed", [None, "smbios1", "scsi0"])
+def test_read_cloud_init_key_from_the_same_bound_vm(monkeypatch, changed):
+    guest = VerifiedHost(
+        "demo01",
+        "192.0.2.8",
+        "00000000-0000-0000-0000-000000000123",
+        "lab/node/116",
+        volumes=(("scsi0", "local:vm-116-disk-0"),),
+    )
+    config = dict(
+        name=guest.name,
+        smbios1="uuid=" + guest.machine_id,
+        scsi0="local:vm-116-disk-0,size=20G",
+        serial0="socket",
+        vga="serial0",
+    )
+    requests = []
+
+    def handler(request):
+        path = "/api2/json/nodes/node/qemu/116/"
+        requests.append(request.method)
+        if request.method == "GET":
+            assert (
+                request.url.path == path + "config"
+                and request.url.params["current"] == "1"
+            )
+            return httpx.Response(200, json={"data": config})
+        assert (
+            request.url.path == path + "termproxy"
+            and request.content == b"serial=serial0"
+        )
+        return httpx.Response(
+            200, json={"data": dict(user="t", ticket="ticket", port=5901)}
+        )
+
+    @contextmanager
+    def terminal(url, **kwargs):
+        assert "/qemu/116/vncwebsocket?" in url
+        frames = iter(
+            [
+                b"OKssh-ed25519 invalid\r\n" + BEGIN[:8],
+                BEGIN[8:] + b"\r\necdsa-sha2-nistp256 other\r\n" + KEY[:25].encode(),
+                KEY[25:].encode() + b" root@demo01\r\n" + END + b"\r\n",
+            ]
+        )
+        sent = []
+        yield SimpleNamespace(recv=lambda **_: next(frames), send=sent.append)
+        assert sent == ["t:ticket\n"]
+        if changed:
+            config[changed] = (
+                "uuid=00000000-0000-0000-0000-000000000456"
+                if changed == "smbios1"
+                else "local:vm-116-disk-2"
+            )
+
+    monkeypatch.setattr(bootstrap, "connect", terminal)
+    with httpx.Client(
+        base_url="https://provider",
+        headers={"Authorization": "test"},
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        if changed:
+            with pytest.raises(OperationError, match="unexpected VM"):
+                cloud_init_host_key(Proxmox(client), guest)
+        else:
+            assert cloud_init_host_key(Proxmox(client), guest) == KEY
+    assert requests == ["GET", "POST", "GET"]

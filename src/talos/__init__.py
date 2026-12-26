@@ -1,6 +1,6 @@
 """Public API for site-owned infrastructure and host recipes."""
 
-from .bootstrap import host_public_key
+from .bootstrap import cloud_init_host_key, host_public_key
 from .cli import exclusive, host_action, host_cli, image_cli, provider_api, running_uuid
 from .cloud import VM, BootDisk, DataDisk, MountPoint, Template, image_name, public_key
 from .config import Infrastructure, ManagedProvider, ProxmoxProvider
@@ -21,6 +21,7 @@ __all__ = [
     "ContainerTemplate",
     "DataDisk",
     "MountPoint",
+    "cloud_init_host_key",
     "ensure_image",
     "host_action",
     "host_public_key",
